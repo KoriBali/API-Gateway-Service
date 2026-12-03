@@ -5,7 +5,15 @@ Nilai diambil apa adanya, karena sudah dibulatkan Calculation Service. Formatter
 hanya memilih dan menyusun, tidak menghitung ulang dan tidak membulatkan.
 """
 from app.modules.calculation import builder
-from app.modules.calculation.schemas import CalculationDisplay, CheckStatus, DisplayCheck, DisplayGoverning
+from app.modules.calculation.schemas import (
+    CalculationDisplay,
+    CheckStatus,
+    DisplayCheck,
+    DisplayGoverning,
+    OpeningDisplay,
+    OpeningDisplayGoverning,
+    OpeningDisplayItem,
+)
 
 # Teks status lolos dari Calculation Service. Nilai lain dibaca sebagai NG.
 ENGINE_OK = "OK"
@@ -49,4 +57,28 @@ def format_display(result_body: dict) -> CalculationDisplay:
         status=run_status.value,
         governing=DisplayGoverning.model_validate(result_body["data"]["summary"]["governing"]),
         checks=_checks(result_body),
+    )
+
+
+# Kebalikan builder: tipe opening Calculation Service kembali ke enum gateway.
+_OPENING_TYPES = {name: kind for kind, name in builder.ENGINE_OPENING_TYPES.items()}
+
+
+def format_opening_display(result_body: dict) -> OpeningDisplay:
+    """Hasil opening per opening, urut sama dengan jawaban."""
+    run_status, _ = builder.read_opening_summary(result_body)
+    data = result_body["data"]
+    return OpeningDisplay(
+        status=run_status.value,
+        governing=OpeningDisplayGoverning.model_validate(data["summary"]["governing"]),
+        items=[
+            OpeningDisplayItem(
+                name=row["name"],
+                opening_type=_OPENING_TYPES[row["opening_type"]],
+                evaluation_height_m=row["evaluation_height_m"],
+                utilization_ratio=row["utilization_ratio"],
+                status=row["status"],
+            )
+            for row in data["opening_parts"]
+        ],
     )

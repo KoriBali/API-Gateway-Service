@@ -8,6 +8,7 @@ import enum
 from decimal import Decimal
 
 from app.database.models.calculation import GroundPosition, PoleKind, StatusCalculationRun
+from app.database.models.calculation_object import OpeningMomentSource, OpeningPartType
 from app.database.models.geometry import ObjectKind, PoleType
 from app.database.models.master import PoleHeightGroundPosition
 
@@ -48,6 +49,16 @@ def resolve_ground_position(height, requested: GroundPosition | None) -> GroundP
 # Nama jenis di kontrak Calculation Service. Dipakai juga laporan untuk membaca balik snapshot.
 ENGINE_POLE_TYPES = {PoleType.taper: "Taper", PoleType.straight: "Straight"}
 ENGINE_OBJECT_TYPES = {ObjectKind.omni: "Omni", ObjectKind.directional: "Directional"}
+ENGINE_OPENING_TYPES = {OpeningPartType.box: "BOX", OpeningPartType.r_type: "R_TYPE"}
+ENGINE_MOMENT_SOURCES = {
+    OpeningMomentSource.lowest_evaluated_height: "LOWEST_EVALUATED_HEIGHT",
+    OpeningMomentSource.actual_opening_height: "ACTUAL_OPENING_HEIGHT",
+}
+
+# Versi kontrak POST /api/opening-part/calculate, terpisah dari versi kontrak tiang.
+OPENING_SCHEMA_VERSION = "1.0"
+# design_standards.code yang punya perhitungan opening di Calculation Service.
+OPENING_DESIGN_STANDARDS = frozenset({3})
 
 class RunSkipReason(str, enum.Enum):
     """Alasan Simpan tidak membuat run. Input tetap tersimpan."""
@@ -288,5 +299,52 @@ def read_summary(result_body: dict) -> tuple[StatusCalculationRun, float]:
     data = result_body["data"]
     if data["schema_version"] != ENGINE_SCHEMA_VERSION:
         raise ValueError(f"Calculation Service answered schema {data['schema_version']!r}")
+    summary = data["summary"]
+    return ENGINE_RUN_STATUSES[summary["status"]], summary["governing"]["utilization_ratio"]
+
+
+# ===== Opening =====
+def opening_height_problem(opening_parts, step_poles) -> str | None:
+    """Pesan bila ada opening di atas puncak step pole tertinggi; None bila semua di dalam tiang.
+    Batas bawah (dasar tiang) sudah dijaga schema."""
+    top = max(_num(s.top_elevation_m) for s in step_poles)
+    for opening in opening_parts:
+        if _num(opening.evaluation_height_m) >= top:
+            return (
+                f"openingParts {opening.name}: evaluationHeightM must be below the highest "
+                f"step pole top ({top} m)"
+            )
+    return None
+
+
+def build_opening_request(pole_request: dict, opening_parts) -> dict:
+    """Body POST /api/opening-part/calculate. pole_request = payload tiang yang sama persis
+    dengan run tiangnya, supaya momen opening berasal dari tiang yang sama. Urut nama.
+    Ukuran box hanya dikirim untuk Box: Calculation Service menolak field box pada R-Type."""
+    rows = []
+    for opening in sorted(opening_parts, key=lambda o: o.name):
+        row = {
+            "name": opening.name,
+            "opening_type": ENGINE_OPENING_TYPES[opening.opening_type],
+            "evaluation_height_m": _num(opening.evaluation_height_m),
+            "moment_source": ENGINE_MOMENT_SOURCES[opening.moment_source],
+            "opening_width_mm": _num(opening.opening_width_mm),
+        }
+        if opening.opening_type == OpeningPartType.box:
+            row.update({
+                "box_width_mm": _num(opening.box_width_mm),
+                "box_dehaba_mm": _num(opening.box_dehaba_mm),
+                "box_thickness_mm": _num(opening.box_thickness_mm),
+            })
+        rows.append(row)
+    return {"pole_request": pole_request, "opening_parts": rows}
+
+
+def read_opening_summary(result_body: dict) -> tuple[StatusCalculationRun, float]:
+    """Status run opening dan utilization_ratio opening penentu, apa adanya dari summary.
+    Versi kontrak lain atau summary yang tidak dikenali: KeyError atau ValueError."""
+    data = result_body["data"]
+    if data["schema_version"] != OPENING_SCHEMA_VERSION:
+        raise ValueError(f"Calculation Service answered opening schema {data['schema_version']!r}")
     summary = data["summary"]
     return ENGINE_RUN_STATUSES[summary["status"]], summary["governing"]["utilization_ratio"]

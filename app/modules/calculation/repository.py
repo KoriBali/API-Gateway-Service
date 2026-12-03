@@ -16,7 +16,14 @@ from app.database.models.calculation import (
     Report,
     StatusCalculationRun,
 )
-from app.database.models.calculation_object import Arm, ArmObject, DirectObject, OverheadWire, StepPole
+from app.database.models.calculation_object import (
+    Arm,
+    ArmObject,
+    CalculationOpening,
+    DirectObject,
+    OverheadWire,
+    StepPole,
+)
 from app.database.models.master import (
     AuthorCode,
     DepartmentCode,
@@ -62,7 +69,7 @@ class CalculationCaseRepository:
 
     @staticmethod
     async def get_detail(db: AsyncSession, case_id: str) -> CalculationCase:
-        """Case beserta step pole, objek langsung, kawat, dan lengan, untuk CalculationCaseDetail."""
+        """Case beserta step pole, objek langsung, kawat, lengan, dan opening, untuk CalculationCaseDetail."""
         stmt = (
             select(CalculationCase)
             .where(CalculationCase.id == case_id)
@@ -71,6 +78,7 @@ class CalculationCaseRepository:
                 selectinload(CalculationCase.direct_objects),
                 selectinload(CalculationCase.overhead_wires),
                 selectinload(CalculationCase.arms).selectinload(Arm.arm_objects),
+                selectinload(CalculationCase.calculation_openings),
             )
             .execution_options(populate_existing=True)
         )
@@ -221,7 +229,7 @@ class CalculationCaseRepository:
         ground_position: GroundPosition, *, commit: bool = True,
     ) -> None:
         """Simpan isian perhitungan tiang standard. Pemanggil sudah mengunci case.
-        data: CalculationInput. Objek langsung, kawat, dan lengan ditulis ulang (hapus lalu
+        data: CalculationInput. Objek langsung, kawat, lengan, dan opening ditulis ulang (hapus lalu
         insert). Objek lengan ikut terhapus lewat ON DELETE CASCADE. Draft dikosongkan:
         isiannya kini tersimpan."""
         previous_height_id = case.pole_standard_height_id
@@ -256,6 +264,10 @@ class CalculationCaseRepository:
                 **arm.model_dump(exclude={"objects"}),
             ))
 
+        await db.execute(delete(CalculationOpening).where(CalculationOpening.calculation_case_id == case.id))
+        for opening in data.opening_parts:
+            db.add(CalculationOpening(calculation_case_id=case.id, **opening.model_dump()))
+
         if commit:
             await db.commit()
         else:
@@ -266,11 +278,15 @@ class CalculationCaseRepository:
     async def create_run(
         db: AsyncSession, *, case_id: str, run_by_user_id: str, status: StatusCalculationRun,
         utilization_ratio: float | None, input_snapshot: dict, result_snapshot: dict | None,
-        error_snapshot: dict | None,
+        error_snapshot: dict | None, run_type: CalculationRunType = CalculationRunType.pole,
+        parent_run_id: str | None = None, commit: bool = True,
     ) -> CalculationRun:
+        """commit=False: hanya flush (id dan run_at sudah terisi); pemanggil menutup transaksi
+        dengan create_run berikutnya, misalnya run opening yang menunjuk run ini."""
         run = CalculationRun(
             calculation_case_id=case_id,
-            run_type=CalculationRunType.pole,
+            run_type=run_type,
+            parent_run_id=parent_run_id,
             status=status,
             utilization_ratio=utilization_ratio,
             input_snapshot=input_snapshot,
@@ -279,6 +295,9 @@ class CalculationCaseRepository:
             run_by_user_id=run_by_user_id,
         )
         db.add(run)
+        if not commit:
+            await db.flush()
+            return run
         await db.commit()
         await db.refresh(run)
         return run
@@ -291,12 +310,25 @@ class CalculationCaseRepository:
 
     @staticmethod
     async def latest_run(db: AsyncSession, case_id: str) -> CalculationRun | None:
-        """Run terbaru case: run_at terbaru, id sebagai penentu bila sama. Termasuk run failed."""
+        """Run tiang terbaru case: run_at terbaru, id sebagai penentu bila sama. Termasuk run failed.
+        Run opening tidak ikut: dibaca lewat opening_run_of run tiangnya."""
         stmt = (
             select(CalculationRun)
-            .where(CalculationRun.calculation_case_id == case_id)
+            .where(
+                CalculationRun.calculation_case_id == case_id,
+                CalculationRun.run_type == CalculationRunType.pole,
+            )
             .order_by(CalculationRun.run_at.desc(), CalculationRun.id)
             .limit(1)
+        )
+        return (await db.execute(stmt)).scalar_one_or_none()
+
+    @staticmethod
+    async def opening_run_of(db: AsyncSession, parent_run_id: str) -> CalculationRun | None:
+        """Run opening yang dihitung atas run tiang ini. Satu run tiang punya paling banyak satu."""
+        stmt = select(CalculationRun).where(
+            CalculationRun.parent_run_id == parent_run_id,
+            CalculationRun.run_type == CalculationRunType.opening,
         )
         return (await db.execute(stmt)).scalar_one_or_none()
 

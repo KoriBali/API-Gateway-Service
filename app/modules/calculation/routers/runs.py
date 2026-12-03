@@ -16,11 +16,17 @@ from app.modules.calculation.schemas import (
     CalculationRunContext,
     CalculationRunRead,
     CalculationSaveResult,
+    OpeningRunRead,
     ReportHeaderRead,
     RunNotCreated,
 )
-from app.services.calculation import POLE_CALCULATE_PATH, EngineUnavailable, post_engine
-from app.database.models.calculation import PoleKind, StatusCalculationRun
+from app.services.calculation import (
+    OPENING_PART_CALCULATE_PATH,
+    POLE_CALCULATE_PATH,
+    EngineUnavailable,
+    post_engine,
+)
+from app.database.models.calculation import CalculationRunType, PoleKind, StatusCalculationRun
 from app.database.models.master import PoleStandardType
 from app.database.models.workflow import WorkType
 
@@ -86,6 +92,7 @@ async def _load_calculation_inputs(db: AsyncSession, case, payload: CalculationI
     height, ground_position, material_names = await validate_pole_input(db, payload)
     conditions = await RequestRepository.get_conditions(db, WorkType.calculation, case.request_id)
     design_standard = await CalculationCaseRepository.get_design_standard(db, conditions.design_standard_id)
+    ensure_openings_calculable(payload.opening_parts, design_standard, height.step_poles)
     return height, ground_position, material_names, conditions, design_standard
 
 
@@ -103,6 +110,25 @@ def ensure_calculable(conditions, design_standard, height=None) -> None:
             status_code=status.HTTP_409_CONFLICT,
             detail={"reason": reason.value, "message": builder.RUN_SKIP_MESSAGES[reason]},
         )
+
+
+def ensure_openings_calculable(opening_parts, design_standard, step_poles) -> None:
+    """Opening hanya untuk design standard yang punya perhitungan opening, dan harus berada
+    di dalam tiang. design_standard None (kondisi belum ada) tidak diperiksa: tidak ada run.
+    Aturan yang bergantung diameter tiang di tinggi opening diperiksa Calculation Service."""
+    if not opening_parts:
+        return
+    if design_standard is not None and design_standard.code not in builder.OPENING_DESIGN_STANDARDS:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "reason": "opening_not_calculable",
+                "message": "Opening parts cannot be calculated for this design standard yet",
+            },
+        )
+    problem = builder.opening_height_problem(opening_parts, step_poles)
+    if problem is not None:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=problem)
 
 
 def catalog_pole_request(*, conditions, design_standard, height, payload: CalculationInput, material_names) -> dict:
@@ -143,7 +169,40 @@ async def calculate_on_engine(engine_request: dict, ref: str):
     return run_status, utilization_ratio, response.body, result_display
 
 
-def _run_read(run, stale_causes: list[str]) -> CalculationRunRead:
+async def calculate_openings_on_engine(opening_request: dict, ref: str):
+    """Hitung opening di Calculation Service tanpa menyimpan apa pun.
+    Mengembalikan (status run opening, utilization_ratio, jawaban mentah, tampilan hasil).
+    Engine menolak: 422 opening_engine_rejected. Engine tidak tersedia atau jawaban tidak dikenali: 503."""
+    try:
+        response = await post_engine(OPENING_PART_CALCULATE_PATH, opening_request)
+        if response.status_code == 422:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail={"reason": "opening_engine_rejected", "engineResponse": response.body},
+            )
+        opening_status, utilization_ratio = builder.read_opening_summary(response.body)
+        opening_display = display.format_opening_display(response.body)
+    except (EngineUnavailable, KeyError, TypeError, ValueError) as e:
+        logger.error(f"Opening calculate failed for {ref}: {e!r}")
+        reason = builder.RunSkipReason.engine_unavailable
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"reason": reason.value, "message": builder.RUN_SKIP_MESSAGES[reason]},
+        )
+    return opening_status, utilization_ratio, response.body, opening_display
+
+
+def _opening_run_read(run) -> OpeningRunRead:
+    return OpeningRunRead(
+        id=run.id,
+        status=run.status,
+        utilization_ratio=run.utilization_ratio,
+        display=display.format_opening_display(run.result_snapshot) if run.result_snapshot is not None else None,
+        error_snapshot=run.error_snapshot,
+    )
+
+
+def _run_read(run, stale_causes: list[str], opening_run=None) -> CalculationRunRead:
     """Run beserta tampilan hasilnya, disusun saat dibaca. Snapshot mentah tidak dikirim."""
     return CalculationRunRead(
         id=run.id,
@@ -155,6 +214,7 @@ def _run_read(run, stale_causes: list[str]) -> CalculationRunRead:
         display=display.format_display(run.result_snapshot) if run.result_snapshot is not None else None,
         error_snapshot=run.error_snapshot,
         stale_causes=stale_causes,
+        opening_run=_opening_run_read(opening_run) if opening_run is not None else None,
     )
 
 
@@ -178,9 +238,14 @@ async def calculate_case(
         conditions=conditions, design_standard=design_standard, height=height, payload=payload, material_names=material_names
     )
     run_status, _, _, result_display = await calculate_on_engine(engine_request, f"case {case.id}")
+    opening_display = None
+    if payload.opening_parts:
+        _, _, _, opening_display = await calculate_openings_on_engine(
+            builder.build_opening_request(engine_request, payload.opening_parts), f"case {case.id}",
+        )
 
     return success_response(
-        data=CalculateResult(status=run_status, display=result_display),
+        data=CalculateResult(status=run_status, display=result_display, opening=opening_display),
         message="Calculation completed",
     )
 
@@ -238,6 +303,8 @@ async def save_and_run(
         ),
     }
 
+    # Opening dihitung atas payload tiang yang sama, kecuali run tiang ditolak.
+    opening_request = None
     try:
         response = await post_engine(POLE_CALCULATE_PATH, engine_request)
         if response.status_code == 422:
@@ -246,19 +313,44 @@ async def save_and_run(
         else:
             run_status, utilization_ratio = builder.read_summary(response.body)
             result_snapshot, error_snapshot = response.body, None
+
+        if detail.opening_parts and run_status != StatusCalculationRun.failed:
+            opening_request = builder.build_opening_request(engine_request, detail.opening_parts)
+            response = await post_engine(OPENING_PART_CALCULATE_PATH, opening_request)
+            if response.status_code == 422:
+                opening_status, opening_ratio, opening_result = StatusCalculationRun.failed, None, None
+                opening_error = {"status_code": 422, "body": response.body}
+            else:
+                opening_status, opening_ratio = builder.read_opening_summary(response.body)
+                opening_result, opening_error = response.body, None
     except (EngineUnavailable, KeyError, TypeError, ValueError) as e:
         logger.error(f"Run not created for case {case.id}: {e!r}")
         return not_created(builder.RunSkipReason.engine_unavailable)
 
-    # Transaksi 2: run immutable.
+    # Transaksi 2: run immutable. Run tiang dan run opening-nya ditulis bersama.
     run = await CalculationCaseRepository.create_run(
         db, case_id=case.id, run_by_user_id=actor.id, status=run_status,
         utilization_ratio=utilization_ratio, input_snapshot=input_snapshot,
         result_snapshot=result_snapshot, error_snapshot=error_snapshot,
+        commit=opening_request is None,
     )
+    opening_run = None
+    if opening_request is not None:
+        opening_run = await CalculationCaseRepository.create_run(
+            db, case_id=case.id, run_by_user_id=actor.id, status=opening_status,
+            utilization_ratio=opening_ratio,
+            input_snapshot={"engine_request": opening_request, "context": input_snapshot["context"]},
+            result_snapshot=opening_result, error_snapshot=opening_error,
+            run_type=CalculationRunType.opening, parent_run_id=run.id,
+        )
 
     return success_response(
-        data=CalculationSaveResult(run_id=run.id, status=run.status),
+        data=CalculationSaveResult(
+            run_id=run.id,
+            status=run.status,
+            opening_run_id=opening_run.id if opening_run is not None else None,
+            opening_status=opening_run.status if opening_run is not None else None,
+        ),
         status_code=status.HTTP_201_CREATED,
         message="Calculation input saved and run created",
     )
@@ -279,8 +371,9 @@ async def get_latest_run(
     if run is None:
         return success_response(data=None, message="The case has no calculation run yet")
     conditions = await RequestRepository.get_conditions(db, WorkType.calculation, case.request_id)
+    opening_run = await CalculationCaseRepository.opening_run_of(db, run.id)
     return success_response(
-        data=_run_read(run, builder.run_stale_causes(case, run, conditions)),
+        data=_run_read(run, builder.run_stale_causes(case, run, conditions), opening_run),
         message="Latest calculation run retrieved",
     )
 
@@ -320,8 +413,17 @@ async def get_case_report(
             status_code=status.HTTP_409_CONFLICT,
             detail={"reason": "run_failed", "message": "A failed run has no report"},
         )
+    opening_run = await CalculationCaseRepository.opening_run_of(db, run.id)
+    if opening_run is not None and opening_run.status == StatusCalculationRun.failed:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "reason": "opening_run_failed",
+                "message": "The opening calculation of the latest run failed; fix the opening parts and save again",
+            },
+        )
     try:
-        data = report.format_report(run)
+        data = report.format_report(run, opening_run)
     except report.ReportTemplateUnavailable:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,

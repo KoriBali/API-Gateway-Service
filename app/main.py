@@ -9,7 +9,6 @@ from app.core.logging import setup_logging
 
 # from app.modules.internal.router import routerInternal
 # from app.modules.load_object.router import routerLoadObject
-from app.modules.opening_part.router import routerOpeningPart
 
 # Database Needs
 from app.core.database import engine, Base
@@ -101,7 +100,6 @@ app.include_router(assignmentRouter)
 # app.include_router(routerInternal)
 
 # app.include_router(routerLoadObject)
-app.include_router(routerOpeningPart)
 
 # Calculation
 app.include_router(calculationRouter)

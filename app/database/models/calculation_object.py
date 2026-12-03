@@ -4,6 +4,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING
 
 from sqlalchemy import (
+    CheckConstraint,
     Enum,
     ForeignKey,
     String,
@@ -158,6 +159,7 @@ class OverheadWire(Base):
 
 # === Opening Type ===
 class OpeningType(str, enum.Enum):
+    """Bentuk opening di gambar (drawing_openings)."""
     box = "box"
     rounded = "rounded"
 
@@ -168,9 +170,36 @@ class OpeningDirection(str, enum.Enum):
     front = "front"
     back = "back"
 
-# === Calculation Opening ===
+
+# === Opening Part (perhitungan) ===
+class OpeningPartType(str, enum.Enum):
+    """Tipe opening yang bisa dihitung Calculation Service."""
+    box = "box"
+    r_type = "r_type"
+
+
+class OpeningMomentSource(str, enum.Enum):
+    """Asal momen lentur opening: posisi cek terendah tiang, atau tinggi opening itu sendiri."""
+    lowest_evaluated_height = "lowest_evaluated_height"
+    actual_opening_height = "actual_opening_height"
+
+
 class CalculationOpening(Base):
+    """Opening pada tiang yang dihitung. Nama dan satuan kolom mengikuti kontrak
+    POST /api/opening-part/calculate. Diameter, tebal, dan momen tiang tidak disimpan:
+    Calculation Service mengambilnya dari perhitungan tiang di tinggi opening."""
     __tablename__ = "calculation_openings"
+    __table_args__ = (
+        # Box: ketiga ukuran box terisi. R-Type: ketiganya kosong.
+        CheckConstraint(
+            "(opening_type = 'box' AND box_width_mm IS NOT NULL AND box_dehaba_mm IS NOT NULL"
+            " AND box_thickness_mm IS NOT NULL)"
+            " OR (opening_type = 'r_type' AND box_width_mm IS NULL AND box_dehaba_mm IS NULL"
+            " AND box_thickness_mm IS NULL)",
+            name="opening_type_dimensions",
+        ),
+        UniqueConstraint("calculation_case_id", "name", name="uq_calculation_openings_name"),
+    )
 
     id: Mapped[str] = mapped_column(
         String,
@@ -183,35 +212,16 @@ class CalculationOpening(Base):
         ForeignKey('calculation_cases.id', ondelete="CASCADE", onupdate="CASCADE")
     )
 
-    type: Mapped[OpeningType] = mapped_column(
-        Enum(OpeningType),
-        nullable=False
-    )
-
-    opening_width: Mapped[Decimal] = mapped_column(
-        Numeric(10, 5),
-        nullable=False
-    )
-
-    box_width: Mapped[Decimal | None] = mapped_column(
-        Numeric(10, 5),
-        nullable=True
-    )
-
-    opening_surface_height: Mapped[Decimal] = mapped_column(
-        Numeric(10, 5),
-        nullable=False
-    )
-
-    box_thickness: Mapped[Decimal | None] = mapped_column(
-        Numeric(10, 5),
-        nullable=True
-    )
-
-    opening_length: Mapped[Decimal] = mapped_column(
-        Numeric(10, 5),
-        nullable=False
-    )
+    name: Mapped[str] = mapped_column(String, nullable=False)
+    opening_type: Mapped[OpeningPartType] = mapped_column(Enum(OpeningPartType), nullable=False)
+    # Elevasi dari dasar tiang.
+    evaluation_height_m: Mapped[Decimal] = mapped_column(Numeric(10, 5), nullable=False)
+    moment_source: Mapped[OpeningMomentSource] = mapped_column(Enum(OpeningMomentSource), nullable=False)
+    opening_width_mm: Mapped[Decimal] = mapped_column(Numeric(10, 5), nullable=False)
+    # Box saja.
+    box_width_mm: Mapped[Decimal | None] = mapped_column(Numeric(10, 5), nullable=True)
+    box_dehaba_mm: Mapped[Decimal | None] = mapped_column(Numeric(10, 5), nullable=True)
+    box_thickness_mm: Mapped[Decimal | None] = mapped_column(Numeric(10, 5), nullable=True)
 
     # Child
     calculation_case: Mapped["CalculationCase"] = relationship(

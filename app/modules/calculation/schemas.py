@@ -12,6 +12,7 @@ from app.database.models.calculation import (
     PoleKind,
     StatusCalculationRun,
 )
+from app.database.models.calculation_object import OpeningMomentSource, OpeningPartType
 from app.database.models.geometry import ObjectKind, PoleType
 
 
@@ -174,6 +175,34 @@ class StepPoleInput(CamelBaseModel):
         return self
 
 
+class OpeningPartInput(CamelBaseModel):
+    """Satu opening pada tiang. Hanya geometri opening: diameter, tebal, material, dan momen
+    diambil Calculation Service dari perhitungan tiang di tinggi opening."""
+    name: ObjectName
+    opening_type: OpeningPartType
+    # Elevasi dari dasar tiang, di bawah puncak step pole tertinggi.
+    evaluation_height_m: float = Field(ge=0)
+    moment_source: OpeningMomentSource
+    opening_width_mm: float = Field(gt=0)
+    # Box saja.
+    box_width_mm: float | None = Field(default=None, gt=0)
+    box_dehaba_mm: float | None = Field(default=None, gt=0)
+    box_thickness_mm: float | None = Field(default=None, gt=0)
+
+    @model_validator(mode="after")
+    def _type_dimensions(self):
+        # Sama dengan CHECK opening_type_dimensions, supaya ditolak 422 sebelum ke engine/DB.
+        box = (self.box_width_mm, self.box_dehaba_mm, self.box_thickness_mm)
+        if self.opening_type == OpeningPartType.box:
+            if any(v is None for v in box):
+                raise ValueError("box openings require boxWidthMm, boxDehabaMm and boxThicknessMm")
+            if self.box_thickness_mm * 2 >= self.box_width_mm:
+                raise ValueError("boxThicknessMm x 2 must be smaller than boxWidthMm")
+        elif any(v is not None for v in box):
+            raise ValueError("r_type openings cannot have boxWidthMm, boxDehabaMm or boxThicknessMm")
+        return self
+
+
 class CalculationInput(CamelBaseModel):
     """Isian satu halaman perhitungan tiang standard: pilihan tinggi dan beban tiang.
     Selain tiang, semuanya boleh kosong. Step pole tidak diterima: dari katalog pilihan tinggi."""
@@ -181,6 +210,8 @@ class CalculationInput(CamelBaseModel):
     direct_objects: list[DirectObjectInput]
     overhead_wires: list[OverheadWireInput] = []
     arms: list[ArmInput] = []
+    # Hanya design standard yang punya perhitungan opening (builder.OPENING_DESIGN_STANDARDS).
+    opening_parts: list[OpeningPartInput] = []
     # Kosong = bawaan baris katalog. embedment = tanpa baseplate, hanya untuk baris on_gl
     # (builder.GROUND_POSITION_CHOICES). Keduanya tidak dikirim ke Calculation Service.
     ground_position: GroundPosition | None = None
@@ -201,6 +232,7 @@ class CalculationInput(CamelBaseModel):
             ("directObjects", self.direct_objects),
             ("overheadWires", self.overhead_wires),
             ("arms", self.arms),
+            ("openingParts", self.opening_parts),
         ):
             names = [row.name for row in rows]
             if len(names) != len(set(names)):
@@ -275,6 +307,18 @@ class ArmRead(CamelBaseModel):
     objects: list[ArmObjectRead] = Field(default=[], validation_alias="arm_objects")
 
 
+class OpeningPartRead(CamelBaseModel):
+    id: str
+    name: str
+    opening_type: OpeningPartType
+    evaluation_height_m: float
+    moment_source: OpeningMomentSource
+    opening_width_mm: float
+    box_width_mm: float | None = None
+    box_dehaba_mm: float | None = None
+    box_thickness_mm: float | None = None
+
+
 class CalculationCaseDetail(CalculationCaseRead):
     """GET satu case dan hasil Simpan: case beserta isi perhitungannya."""
     evaluated_positions_m: list[float] | None = None
@@ -282,6 +326,8 @@ class CalculationCaseDetail(CalculationCaseRead):
     direct_objects: list[DirectObjectRead] = []
     overhead_wires: list[OverheadWireRead] = []
     arms: list[ArmRead] = []
+    # Dinamai sama dengan body Hitung/Simpan. Dibaca dari relasi calculation_openings.
+    opening_parts: list[OpeningPartRead] = Field(default=[], validation_alias="calculation_openings")
     # Keterangan, bukan palang. None = bukan tiang standard atau belum pilih tinggi.
     geometry_differs_from_catalog: bool | None = None
 
@@ -321,6 +367,28 @@ class CalculationDisplay(CamelBaseModel):
     status: CheckStatus
     governing: DisplayGoverning
     checks: list[DisplayCheck]
+
+
+class OpeningDisplayItem(CamelBaseModel):
+    """Hasil satu opening, apa adanya dari Calculation Service."""
+    name: str
+    opening_type: OpeningPartType
+    evaluation_height_m: float
+    utilization_ratio: float
+    # Teks Calculation Service: "OK" / "NG".
+    status: str
+
+
+class OpeningDisplayGoverning(CamelBaseModel):
+    name: str
+    utilization_ratio: float
+
+
+class OpeningDisplay(CamelBaseModel):
+    """Hasil perhitungan opening. Terpisah dari status tiang: opening NG tidak membuat run tiang NG."""
+    status: CheckStatus
+    governing: OpeningDisplayGoverning
+    items: list[OpeningDisplayItem]
 
 
 
@@ -530,6 +598,103 @@ class ReportOverheadWireResult(CamelBaseModel):
     wind_tension_n: float
 
 
+class ReportOpeningBoxGeometry(CamelBaseModel):
+    outer_radius_mm: float
+    inner_radius_mm: float
+    opening_half_angle_rad: float
+    box_edge_half_angle_rad: float
+    opening_angle_sin: float
+    opening_angle_cos: float
+    box_edge_angle_sin: float
+    box_edge_angle_cos: float
+    c_mm: float
+    d_mm: float
+    e_mm: float
+    f_mm: float
+    g_mm: float
+    h_mm: float
+
+
+class ReportOpeningBoxSection(CamelBaseModel):
+    box_groove_ix_cm4: float
+    box_after_opening_ix_cm4: float
+    pole_after_opening_ix_cm4: float
+    combined_ix_cm4: float
+    box_groove_iy_cm4: float
+    box_after_opening_iy_cm4: float
+    pole_after_opening_iy_cm4: float
+    combined_iy_cm4: float
+    section_modulus_zx_cm3: float
+    section_modulus_zy1_cm3: float
+    section_modulus_zy2_cm3: float
+
+
+class ReportOpeningRTypeGeometry(CamelBaseModel):
+    outer_radius_mm: float
+    inner_radius_mm: float
+    opening_half_angle_rad: float
+    centroid_offset_h_mm: float
+    g_mm: float
+
+
+class ReportOpeningRTypeSection(CamelBaseModel):
+    moment_of_inertia_x_cm4: float
+    moment_of_inertia_y_cm4: float
+    section_modulus_x_cm3: float
+    section_modulus_y1_cm3: float
+    section_modulus_y2_cm3: float
+
+
+class ReportOpeningPartBase(CamelBaseModel):
+    """Hasil satu opening, apa adanya dari Calculation Service (sudah dibulatkan)."""
+    name: str
+    evaluation_height_m: float
+    moment_source: OpeningMomentSource
+    opening_width_mm: float
+    # Tinggi asal momen dan momen gabungan angin lurus di sana.
+    moment_evaluation_height_m: float
+    max_bending_moment_nm: float
+    # Step pole di tinggi opening: diameter di tinggi itu, tebal bawah.
+    pole_name: str
+    material_name: str
+    pole_diameter_mm: float
+    pole_thickness_mm: float
+    # Zx, Zy1, atau Zy2: section modulus terkecil.
+    governing_section_modulus_name: str
+    governing_section_modulus_cm3: float
+    calculated_stress_n_mm2: float
+    allowable_stress_n_mm2: float
+    utilization_ratio: float
+    limit_ratio: float
+    status: CheckStatus
+    # Teks laporan bahasa Jepang dari Calculation Service.
+    engineering_note: str
+
+
+class ReportBoxOpeningPart(ReportOpeningPartBase):
+    opening_type: Literal["box"]
+    box_width_mm: float
+    box_dehaba_mm: float
+    box_thickness_mm: float
+    geometry: ReportOpeningBoxGeometry
+    section_properties: ReportOpeningBoxSection
+
+
+class ReportRTypeOpeningPart(ReportOpeningPartBase):
+    opening_type: Literal["r_type"]
+    geometry: ReportOpeningRTypeGeometry
+    section_properties: ReportOpeningRTypeSection
+
+
+ReportOpeningPart = Annotated[ReportBoxOpeningPart | ReportRTypeOpeningPart, Field(discriminator="opening_type")]
+
+
+class ReportOpeningSummary(CamelBaseModel):
+    """Status gabungan opening (NG bila ada satu opening NG). Tidak ikut status run tiang."""
+    status: CheckStatus
+    governing: OpeningDisplayGoverning
+
+
 # ===== Header laporan =====
 ReportText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255)]
 OptionalReportText = Annotated[str, StringConstraints(strip_whitespace=True, max_length=255)]
@@ -595,6 +760,9 @@ class CalculationReport(CamelBaseModel):
     overall: ReportOverallCheck
     arms: list[ReportArmResult]
     overhead_wires: list[ReportOverheadWireResult]
+    # Kosong bila case tanpa opening, dan untuk run sebelum opening bisa dihitung.
+    opening_parts: list[ReportOpeningPart] = []
+    opening_summary: ReportOpeningSummary | None = None
 
 
 # ===== Laporan New JIL =====
@@ -864,6 +1032,17 @@ class CalculationRunContext(CamelBaseModel):
 StaleCause = Literal["input", "conditions"]
 
 
+class OpeningRunRead(CamelBaseModel):
+    """Run opening: perhitungan opening atas run tiang induknya."""
+    id: str
+    status: StatusCalculationRun
+    utilization_ratio: float | None = None
+    # None untuk run failed.
+    display: OpeningDisplay | None = None
+    # Jawaban penolakan Calculation Service. Hanya terisi untuk run failed.
+    error_snapshot: dict[str, Any] | None = None
+
+
 class CalculationRunRead(CamelBaseModel):
     """GET .../runs: run terbaru case. Snapshot mentah tetap di database dan dibaca laporan."""
     id: str
@@ -878,6 +1057,9 @@ class CalculationRunRead(CamelBaseModel):
     error_snapshot: dict[str, Any] | None = None
     # Kosong = run masih menggambarkan isian dan kondisi sekarang.
     stale_causes: list[StaleCause]
+    # Run opening yang dihitung atas run ini. None bila case tanpa opening.
+    opening_run: OpeningRunRead | None = None
+
 
 
 class RunNotCreated(CamelBaseModel):
@@ -890,6 +1072,9 @@ class CalculationSaveResult(CamelBaseModel):
     run_id: str | None = None
     status: StatusCalculationRun | None = None
     run_not_created: RunNotCreated | None = None
+    # Terisi bila case punya opening dan run tiang tidak failed.
+    opening_run_id: str | None = None
+    opening_status: StatusCalculationRun | None = None
 
 
 # ===== Draft isian perhitungan =====
@@ -900,6 +1085,7 @@ CALCULATION_DRAFT_KEYS = frozenset({
     "directObjects",
     "overheadWires",
     "arms",
+    "openingParts",
     "groundPosition",
     "embedmentLengthMm",
 })
@@ -916,3 +1102,5 @@ class CalculateResult(CamelBaseModel):
     """Hasil Hitung: status dan tampilan hasil. Payload dan jawaban mentah ada di run (Simpan)."""
     status: StatusCalculationRun
     display: CalculationDisplay
+    # Hasil opening. None bila isian tanpa opening.
+    opening: OpeningDisplay | None = None
