@@ -48,6 +48,9 @@ from app.modules.files.routers import router as filesRouter
 # Project Tools: calculation pole tanpa request, Simpan satu alur ke request
 from app.modules.project_tools.routers import router as projectToolsRouter
 
+# Salesforce: intake Design Request outsourced (webhook, sync, pemantauan)
+from app.modules.salesforce.routers import router as salesforceRouter
+
 # setup logging saat app start
 setup_logging()
 
@@ -117,6 +120,9 @@ app.include_router(filesRouter)
 
 # Project Tools
 app.include_router(projectToolsRouter)
+
+# Salesforce
+app.include_router(salesforceRouter)
 
 
 

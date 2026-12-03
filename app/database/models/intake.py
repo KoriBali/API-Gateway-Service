@@ -250,6 +250,23 @@ class Request(Base):
         nullable=True,
     )
 
+    # Asal Salesforce: terisi = request dibuat sync dan field intake-nya milik Salesforce.
+    salesforce_record_id: Mapped[str | None] = mapped_column(
+        ForeignKey("salesforce_design_requests.sf_record_id", ondelete="RESTRICT", onupdate="CASCADE"),
+        nullable=True,
+        unique=True,
+    )
+    # 履歴No. Salesforce (urutan request dalam satu PJ), teks apa adanya.
+    history_no: Mapped[str | None] = mapped_column(
+        String,
+        nullable=True,
+    )
+    # Request_Key__c Salesforce, teks apa adanya.
+    external_ref: Mapped[str | None] = mapped_column(
+        String,
+        nullable=True,
+    )
+
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=lambda: datetime.now(timezone.utc),

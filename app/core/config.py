@@ -67,12 +67,32 @@ class Settings(BaseSettings):
     # Umur URL unduh, dalam detik.
     FILE_DOWNLOAD_URL_SECONDS: int = 300
 
+    # ===== Salesforce (intake Design Request outsourced) =====
+    # Kosong = integrasi mati: endpoint webhook dan sync menjawab 503, app tetap jalan.
+    SF_MY_DOMAIN_URL: str = ""
+    SF_API_VERSION: str = ""
+    SF_CLIENT_ID: str = ""
+    SF_CLIENT_SECRET: str = ""
+    # Kunci bersama header X-Koribali-Webhook-Key (dari Salesforce) dan X-Koribali-Sync-Key (dari cron).
+    SF_WEBHOOK_KEY: str = ""
+    SF_SYNC_KEY: str = ""
+    # Kode department Koribali penerima request YS dari Salesforce.
+    SF_YS_DEPARTMENT_CODE: str = ""
+    # Jeda sebelum sync yang dipicu webhook, supaya bel beruntun tergabung jadi satu sync.
+    SF_WEBHOOK_DEBOUNCE_SECONDS: float = 5.0
+    # Umur kunci sync. Sync yang mati di tengah jalan melepas kuncinya sendiri sesudah ini.
+    SF_SYNC_LEASE_SECONDS: int = 300
+
     @model_validator(mode="after")
     def _storage_credentials(self):
         # Gagal saat start, bukan saat unggahan pertama.
         if self.STORAGE_BACKEND == "supabase" and not (self.SUPABASE_URL and self.SUPABASE_SERVICE_KEY):
             raise ValueError("STORAGE_BACKEND=supabase requires SUPABASE_URL and SUPABASE_SERVICE_KEY")
         return self
+
+    @property
+    def salesforce_enabled(self) -> bool:
+        return all((self.SF_MY_DOMAIN_URL, self.SF_API_VERSION, self.SF_CLIENT_ID, self.SF_CLIENT_SECRET))
 
     @property
     def allowed_origins_list(self) -> list[str]:

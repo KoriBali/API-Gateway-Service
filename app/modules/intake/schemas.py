@@ -389,6 +389,10 @@ class RequestRead(CamelBaseModel):
     due_date: date | None = None
     requesting_department_name: str
     notes: str | None = None
+    # Terisi = request dibuat dari Salesforce; field intake-nya hanya bisa diubah di Salesforce.
+    salesforce_record_id: str | None = None
+    history_no: str | None = None
+    external_ref: str | None = None
     created_at: datetime
     updated_at: datetime
 

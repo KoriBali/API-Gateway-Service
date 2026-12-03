@@ -47,3 +47,4 @@ from .workflow import (
     NcChecklistItem,
     NcChecklistItemMaster,
 )
+from .salesforce import SalesforceWebhookEvent, SalesforceDesignRequest, SalesforceSyncState, SalesforceRequestChange

@@ -36,7 +36,7 @@ from app.modules.assignment.repository import AssignmentRepository
 from app.modules.case.repository import CaseRepository
 from app.modules.files.repository import FileRepository
 from app.modules.assignment.permissions import WORK_TYPES_OF
-from app.modules.checklist.repository import ChecklistRepository
+from app.modules.checklist.repository import ChecklistRepository, MasterItemRepository
 from app.modules.workflow.gate import PRE_SUBMIT_STATUSES, apply_prevention_status, current_checklist
 from app.modules.intake.schemas import (
     ProjectCreate,
@@ -323,12 +323,13 @@ class RequestRepository:
         db.add(req)
         await db.flush()  # butuh req.id untuk baris anak
 
-        db.add(RequestSharedDetails(request_id=req.id, **_dump(payload.shared_details)))
-        if payload.brand_line == BrandLine.yp:
-            db.add(RequestYpDetails(request_id=req.id, brand_line=BrandLine.yp, **_dump(payload.yp_details)))
-        else:
-            db.add(RequestYsDetails(request_id=req.id, brand_line=BrandLine.ys, **_dump(payload.ys_details)))
-        db.add(RequestFinish(request_id=req.id, **_dump(payload.finish)))
+        RequestRepository.add_detail_rows(
+            db, req,
+            shared=_dump(payload.shared_details),
+            yp=_dump(payload.yp_details),
+            ys=_dump(payload.ys_details),
+            finish=_dump(payload.finish),
+        )
         for assignee_user_id, work_type in assignments:
             db.add(RequestAssignment(
                 request_id=req.id,
@@ -345,18 +346,54 @@ class RequestRepository:
         return req
 
     @staticmethod
+    def add_detail_rows(
+        db: AsyncSession, req: Request, *,
+        shared: dict | None = None, yp: dict | None = None, ys: dict | None = None, finish: dict | None = None,
+    ) -> None:
+        """Baris shared, ekstensi form (sesuai brand_line), dan finish lahir bersama request,
+        walau isiannya kosong. req.id harus sudah ada (flush)."""
+        db.add(RequestSharedDetails(request_id=req.id, **(shared or {})))
+        if req.brand_line == BrandLine.yp:
+            db.add(RequestYpDetails(request_id=req.id, brand_line=BrandLine.yp, **(yp or {})))
+        else:
+            db.add(RequestYsDetails(request_id=req.id, brand_line=BrandLine.ys, **(ys or {})))
+        db.add(RequestFinish(request_id=req.id, **(finish or {})))
+
+    @staticmethod
+    async def checklist_work_types_without_master(
+        db: AsyncSession, req: Request, design_type: DesignType,
+    ) -> list[WorkType]:
+        """Work type yang akan masuk checklist siklus berjalan bila designType diubah, tetapi
+        belum punya item master aktif. Checklist tanpa item untuk sebuah work type akan lolos
+        gerbang tanpa memeriksanya, jadi perubahan seperti itu harus ditolak."""
+        if req.status not in PRE_SUBMIT_STATUSES:
+            return []
+        revision_round_id, _ = await RequestEventRepository.current_cycle(db, req.id)
+        checklist = await current_checklist(db, req.id, revision_round_id)
+        if checklist is None:
+            return []
+        added = await ChecklistRepository.missing_work_types(db, checklist, WORK_TYPES_OF[design_type])
+        return await MasterItemRepository.work_types_without_active(db, added)
+
+    @staticmethod
+    async def after_design_type_change(db: AsyncSession, req: Request) -> None:
+        """designType mengubah syarat 2 prevention_check, dan checklist siklus berjalan
+        ikut melebar. Pemanggil wajib sudah mengunci req. Tidak commit."""
+        if req.status not in PRE_SUBMIT_STATUSES:
+            return
+        revision_round_id, _ = await RequestEventRepository.current_cycle(db, req.id)
+        checklist = await current_checklist(db, req.id, revision_round_id)
+        if checklist is not None:
+            await ChecklistRepository.add_missing_work_types(db, checklist, WORK_TYPES_OF[req.design_type])
+        await db.flush()
+        await apply_prevention_status(db, req)
+
+    @staticmethod
     async def update(db: AsyncSession, req: Request, payload: RequestUpdate) -> Request:
         data = payload.model_dump(exclude_unset=True)
         _apply(req, data, _REQUEST_EDITABLE)
-        if "design_type" in data and req.status in PRE_SUBMIT_STATUSES:
-            # designType mengubah syarat 2 prevention_check, dan checklist siklus berjalan
-            # ikut melebar. Pemanggil wajib sudah mengunci req.
-            revision_round_id, _ = await RequestEventRepository.current_cycle(db, req.id)
-            checklist = await current_checklist(db, req.id, revision_round_id)
-            if checklist is not None:
-                await ChecklistRepository.add_missing_work_types(db, checklist, WORK_TYPES_OF[req.design_type])
-            await db.flush()
-            await apply_prevention_status(db, req)
+        if "design_type" in data:
+            await RequestRepository.after_design_type_change(db, req)
         await db.commit()
 
         await db.refresh(req)

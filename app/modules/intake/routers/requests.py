@@ -9,11 +9,14 @@ from app.utils.response import success_response
 from app.modules.intake import permissions
 from app.modules.assignment import permissions as assignment_permissions
 from app.modules.workflow.repository import RequestEventRepository
-from app.modules.workflow.gate import PRE_SUBMIT_STATUSES, current_checklist
-from app.modules.checklist.repository import ChecklistRepository, MasterItemRepository
+from app.modules.workflow.gate import PRE_SUBMIT_STATUSES
 from app.modules.intake.request_no import RequestNoWarning, parse_request_no, tail_matches_brand
 from app.modules.intake.repository import CoverUploadRepository, ProjectRepository, RequestRepository
 from app.modules.files.repository import FileRepository
+from app.modules.salesforce import mapping as salesforce_mapping
+from app.modules.salesforce.repository import StagingRepository
+from app.database.models.salesforce import SalesforceSyncStatus
+from app.utils.base_schema import snake_to_camel
 from app.modules.files import storage
 from app.database.models.workflow import WorkType
 from app.database.models.intake import (
@@ -75,21 +78,25 @@ async def _ensure_region_exists(db: AsyncSession, region_id: str | None) -> None
 async def _ensure_checklist_can_widen(db: AsyncSession, req, design_type: DesignType) -> None:
     """designType yang melebar menyalin item work type baru ke checklist siklus berjalan.
     Tanpa item master aktif untuk work type itu, checklist akan lolos gerbang tanpa memeriksanya."""
-    if req.status not in PRE_SUBMIT_STATUSES:
-        return
-    revision_round_id, _ = await RequestEventRepository.current_cycle(db, req.id)
-    checklist = await current_checklist(db, req.id, revision_round_id)
-    if checklist is None:
-        return
-    added = await ChecklistRepository.missing_work_types(
-        db, checklist, assignment_permissions.WORK_TYPES_OF[design_type],
-    )
-    missing = await MasterItemRepository.work_types_without_active(db, added)
+    missing = await RequestRepository.checklist_work_types_without_master(db, req, design_type)
     if missing:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="No active checklist master items for workType "
                    + ", ".join(f"'{wt.value}'" for wt in missing),
+        )
+
+
+def _ensure_not_salesforce_owned(req, data: dict, owned: tuple[str, ...]) -> None:
+    """Field intake request asal Salesforce ditimpa setiap sync; mengubahnya di sini akan hilang."""
+    if req.salesforce_record_id is None:
+        return
+    blocked = [snake_to_camel(name) for name in owned if name in data]
+    if blocked:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"reason": "salesforce_owned_fields", "fields": blocked,
+                    "message": "These fields come from Salesforce; change them in Salesforce"},
         )
 
 
@@ -362,6 +369,7 @@ async def update_request(
 ):
     data = payload.model_dump(exclude_unset=True)
     req = await _load_managed(db, request_id, actor, for_update="design_type" in data)
+    _ensure_not_salesforce_owned(req, data, salesforce_mapping.REQUEST_FIELDS)
 
     # Pasangan project dan pjNo dicek dalam bentuk akhirnya: gabungan payload dan nilai tersimpan.
     project_id = data.get("project_id", req.project_id)
@@ -392,6 +400,7 @@ async def update_shared_details(
     actor: CurrentUser = Depends(_ANY_ROLE),
 ):
     req = await _load_managed(db, request_id, actor)
+    _ensure_not_salesforce_owned(req, payload.model_dump(exclude_unset=True), salesforce_mapping.SHARED_FIELDS)
     await RequestRepository.update_shared_details(db, req, payload)
 
     return await _detail_response(db, request_id, "Shared details updated")
@@ -517,6 +526,16 @@ async def delete_request(
     if req.status not in PRE_SUBMIT_STATUSES or await RequestEventRepository.has_submit(db, req.id):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT,
                             detail="Only requests that were never submitted can be deleted")
+    # Request asal Salesforce yang masih di-outsource akan dibuat lagi oleh sync berikutnya.
+    if req.salesforce_record_id is not None:
+        staged = await StagingRepository.get(db, req.salesforce_record_id)
+        if staged is not None and staged.sync_status != SalesforceSyncStatus.removed:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={"reason": "salesforce_linked",
+                        "message": "This request is still outsourced in Salesforce; "
+                                   "it can be deleted after outsourcing is revoked there"},
+            )
 
     # Baris berkas ikut terhapus (CASCADE), objek storage-nya dibersihkan sesudah commit.
     storage_refs = await FileRepository.storage_refs_for_request(db, req.id)

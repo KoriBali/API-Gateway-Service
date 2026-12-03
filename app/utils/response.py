@@ -32,12 +32,17 @@ def success_response(
     message: str | None = None,
     success : bool = True,
     status_code: int = 200,
-    to_camel: bool = True  # Tambahkan flag ini
+    to_camel: bool = True,  # Tambahkan flag ini
+    verbatim: dict | None = None,
 ) -> JSONResponse:
+    """verbatim: key tambahan di data yang isinya dikirim apa adanya, tanpa camelCase
+    (mis. record sistem luar dengan nama field aslinya seperti Brand__c). data harus dict/model."""
 
     encoded = jsonable_encoder(data, by_alias=to_camel)
     if to_camel:
         encoded = _camelize_keys(encoded)
+    if verbatim:
+        encoded.update(jsonable_encoder(verbatim))
 
     return JSONResponse(
         status_code=status_code,
