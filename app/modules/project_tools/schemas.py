@@ -1,7 +1,8 @@
 """Body dan jawaban Project Tools calculation pole.
 
 Sesi tool tidak pernah tersimpan: conditions dan isian dikirim utuh di setiap panggilan
-(Hitung, preview laporan, Simpan). Simpan menulis semuanya ke request dalam satu transaksi.
+(Hitung, preview laporan, Simpan). Simpan menulis semuanya ke request yang sudah ada
+dalam satu transaksi.
 """
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Annotated, Literal
@@ -9,10 +10,9 @@ from typing import Annotated, Literal
 from pydantic import Field, field_validator, model_validator
 
 from app.database.models.calculation import StatusCalculationRun
-from app.database.models.intake import DesignType, RequestStatus
+from app.database.models.intake import RequestStatus
 from app.modules.calculation.builder import BASE_ELEVATION_M
 from app.modules.calculation.schemas import CalculationCaseFields, CalculationInput, StepPoleInput
-from app.modules.intake.schemas import RequestCreate
 from app.utils.base_schema import CamelBaseModel
 
 # Skala kolom angka calculation_conditions: Numeric(10, 5).
@@ -89,47 +89,24 @@ class PoleToolSession(CamelBaseModel):
     input: PoleToolInput
 
 
-class PoleToolNewRequest(RequestCreate):
-    """Body create request tanpa assignments: pengerjanya user yang menekan Simpan."""
-
-    @model_validator(mode="before")
-    @classmethod
-    def _reject_assignments(cls, data):
-        if isinstance(data, dict) and "assignments" in data:
-            raise ValueError("assignments cannot be sent; the user who saves is assigned to calculation")
-        return data
-
-    @model_validator(mode="before")
-    @classmethod
-    def _reject_cover_upload(cls, data):
-        if isinstance(data, dict) and ({"coverUploadId", "cover_upload_id"} & data.keys()):
-            raise ValueError("coverUploadId cannot be sent here; save the cover with POST /api/requests")
-        return data
-
-    @model_validator(mode="after")
-    def _includes_calculation(self):
-        if self.design_type == DesignType.drawing:
-            raise ValueError("designType must include calculation")
-        return self
-
-
 class PoleToolSave(PoleToolSession):
-    """Body Simpan: tepat satu tujuan, request yang sudah ada atau request baru."""
-    request_id: str | None = Field(default=None, min_length=1)
-    new_request: PoleToolNewRequest | None = None
+    """Body Simpan: hasil sesi tool disimpan ke request yang sudah ada."""
+    request_id: str = Field(min_length=1)
     # Judul kosong = requests.subject, sama dengan create case.
     case: CalculationCaseFields = Field(default_factory=CalculationCaseFields)
 
-    @model_validator(mode="after")
-    def _one_target(self):
-        if (self.request_id is None) == (self.new_request is None):
-            raise ValueError("Send exactly one of requestId or newRequest")
-        return self
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_new_request(cls, data):
+        # Field tak dikenal biasanya diabaikan; yang ini ditolak supaya pengirim tahu
+        # request tidak lagi dibuat dari sini.
+        if isinstance(data, dict) and ({"newRequest", "new_request"} & data.keys()):
+            raise ValueError("newRequest is not accepted; create the request first, then send its requestId")
+        return data
 
 
 class PoleToolSaveResult(CamelBaseModel):
     request_id: str
-    request_created: bool
     # Status request sesudah Simpan (internal atau prevention_check dihitung ulang).
     request_status: RequestStatus
     assignment_created: bool
