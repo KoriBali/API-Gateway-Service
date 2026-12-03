@@ -1,5 +1,5 @@
 """Project Tools calculation pole: Hitung dan preview laporan tanpa request dan tanpa
-menyimpan apa pun, lalu Simpan satu alur ke request yang sudah ada atau request baru.
+menyimpan apa pun, lalu Simpan satu alur ke request yang sudah ada.
 
 "pole" = perhitungan primary (tiang). Perhitungan secondary kelak memakai path sendiri.
 """
@@ -19,7 +19,6 @@ from app.modules.calculation.routers.runs import calculate_on_engine, ensure_cal
 from app.modules.calculation.schemas import CalculateResult
 from app.modules.case import permissions as case_permissions
 from app.modules.intake.repository import RequestRepository
-from app.modules.intake.routers.requests import validate_create_payload
 from app.modules.intake.schemas import CalculationConditionsCreate
 from app.modules.project_tools import permissions
 from app.modules.project_tools.repository import ProjectToolRepository, catalog_shape, comparable_shape
@@ -198,10 +197,7 @@ async def save_pole(
         )
 
     # Periksa dulu, tanpa kunci.
-    if payload.new_request is not None:
-        await validate_create_payload(db, actor, payload.new_request)
-    else:
-        await _load_target(db, actor, payload.request_id, payload, for_update=False)
+    await _load_target(db, actor, payload.request_id, payload, for_update=False)
     height, ground_position, design_standard, engine_request = await _prepare(db, payload)
     expected_catalog = catalog_shape(height, height.step_poles)
     if comparable_shape(catalog_shape(payload.input, payload.input.step_poles)) != comparable_shape(expected_catalog):
@@ -222,32 +218,17 @@ async def save_pole(
     # Tulis dalam SATU transaksi. Repository dipanggil commit=False; create_run
     # di akhir yang commit. Penolakan di bagian ini membuang semua tulisan (sesi ditutup
     # tanpa commit).
-    request_created = payload.new_request is not None
-    if request_created:
+    req, existing_conditions = await _load_target(db, actor, payload.request_id, payload, for_update=True)
+    assignment_created = not await AssignmentRepository.has_active(db, req.id, actor.id, WorkType.calculation)
+    if assignment_created:
         await assignment_permissions.ensure_assignable(
-            db, department_id=actor.department_id, design_type=payload.new_request.design_type,
+            db, department_id=req.responsible_department_id, design_type=req.design_type,
             assignee_user_id=actor.id, work_type=WorkType.calculation,
         )
-        req = await RequestRepository.create(
-            db, payload.new_request,
-            created_by_user_id=actor.id,
-            responsible_department_id=actor.department_id,
-            assignments=[(actor.id, WorkType.calculation)],
-            commit=False,
+        await AssignmentRepository.create(
+            db, request_id=req.id, assignee_user_id=actor.id, work_type=WorkType.calculation,
+            assigned_by_user_id=actor.id, commit=False,
         )
-        existing_conditions, assignment_created = None, True
-    else:
-        req, existing_conditions = await _load_target(db, actor, payload.request_id, payload, for_update=True)
-        assignment_created = not await AssignmentRepository.has_active(db, req.id, actor.id, WorkType.calculation)
-        if assignment_created:
-            await assignment_permissions.ensure_assignable(
-                db, department_id=req.responsible_department_id, design_type=req.design_type,
-                assignee_user_id=actor.id, work_type=WorkType.calculation,
-            )
-            await AssignmentRepository.create(
-                db, request_id=req.id, assignee_user_id=actor.id, work_type=WorkType.calculation,
-                assigned_by_user_id=actor.id, commit=False,
-            )
 
     conditions_created = existing_conditions is None
     if conditions_created:
@@ -291,7 +272,6 @@ async def save_pole(
     return success_response(
         data=PoleToolSaveResult(
             request_id=request_id,
-            request_created=request_created,
             request_status=saved.status,
             assignment_created=assignment_created,
             conditions_created=conditions_created,
