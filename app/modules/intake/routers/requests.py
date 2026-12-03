@@ -174,13 +174,16 @@ async def list_requests(
     project_id: str | None = Query(default=None, alias="projectId"),
     request_type: RequestType | None = Query(default=None, alias="requestType"),
     request_classification: RequestClassification | None = Query(default=None, alias="requestClassification"),
-    design_type: DesignType | None = Query(default=None, alias="designType"),
+    # status dan designType boleh diulang (?status=internal&status=prevention_check): cocok salah satu.
+    design_types: list[DesignType] | None = Query(default=None, alias="designType"),
     pole_category_id: str | None = Query(default=None, alias="poleCategoryId"),
     due_from: date | None = Query(default=None, alias="dueFrom"),
     due_to: date | None = Query(default=None, alias="dueTo"),
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
-    status_filter: RequestStatus | None = Query(default=None, alias="status"),
+    statuses: list[RequestStatus] | None = Query(default=None, alias="status"),
+    # Potongan teks requestNo atau subject, tanpa membedakan huruf besar dan kecil.
+    search: str | None = Query(default=None, min_length=1, max_length=100),
     has_active_worker: bool | None = Query(default=None, alias="hasActiveWorker"),
     has_case_without_active_owner: bool | None = Query(default=None, alias="hasCaseWithoutActiveOwner"),
     has_cover: bool | None = Query(default=None, alias="hasCover"),
@@ -194,13 +197,14 @@ async def list_requests(
         project_id=project_id,
         request_type=request_type,
         request_classification=request_classification,
-        design_type=design_type,
+        design_types=design_types,
         pole_category_id=pole_category_id,
         due_from=due_from,
         due_to=due_to,
         limit=limit,
         offset=offset,
-        status=status_filter,
+        statuses=statuses,
+        search=search,
         has_active_worker=has_active_worker,
         has_case_without_active_owner=has_case_without_active_owner,
         has_cover=has_cover,
@@ -281,8 +285,7 @@ async def get_request(
 
 # ===== Create / intake (semua role kecuali reviewer, beserta assignment awal) =====
 async def validate_create_payload(db: AsyncSession, actor: CurrentUser, payload: RequestCreate) -> None:
-    """Pemeriksaan create request selain assignment. Dipakai create request dan Simpan
-    Project Tools dengan request baru, supaya kedua pintu menolak hal yang sama."""
+    """Pemeriksaan create request selain assignment."""
     # responsible_department_id dikunci ke departemen pembuat
     if actor.department_id is None:
         raise HTTPException(

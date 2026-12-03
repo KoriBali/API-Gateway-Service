@@ -218,11 +218,12 @@ class RequestRepository:
         project_id: str | None = None,
         request_type: RequestType | None = None,
         request_classification: RequestClassification | None = None,
-        design_type: DesignType | None = None,
+        design_types: list[DesignType] | None = None,
         pole_category_id: str | None = None,
         due_from: date | None = None,
         due_to: date | None = None,
-        status: RequestStatus | None = None,
+        statuses: list[RequestStatus] | None = None,
+        search: str | None = None,
         has_active_worker: bool | None = None,
         has_case_without_active_owner: bool | None = None,
         has_cover: bool | None = None,
@@ -263,16 +264,25 @@ class RequestRepository:
             stmt = stmt.where(Request.request_type == request_type)
         if request_classification is not None:
             stmt = stmt.where(Request.request_classification == request_classification)
-        if design_type is not None:
-            stmt = stmt.where(Request.design_type == design_type)
+        if design_types:
+            stmt = stmt.where(Request.design_type.in_(design_types))
         if pole_category_id is not None:
             stmt = stmt.where(Request.pole_category_id == pole_category_id)
         if due_from is not None:
             stmt = stmt.where(Request.due_date >= due_from)
         if due_to is not None:
             stmt = stmt.where(Request.due_date <= due_to)
-        if status is not None:
-            stmt = stmt.where(Request.status == status)
+        if statuses:
+            stmt = stmt.where(Request.status.in_(statuses))
+        term = (search or "").strip()
+        if term:
+            # %, _, dan \ dicari sebagai huruf biasa, bukan wildcard LIKE.
+            escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            pattern = f"%{escaped}%"
+            stmt = stmt.where(or_(
+                Request.request_no.ilike(pattern, escape="\\"),
+                Request.subject.ilike(pattern, escape="\\"),
+            ))
         if has_active_worker is not None:
             # Penyaring request tanpa pengerja aktif, selalu dihitung dari data.
             clause = AssignmentRepository.active_worker_clause()
