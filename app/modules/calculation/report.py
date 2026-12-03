@@ -23,6 +23,7 @@ from app.modules.calculation.schemas import (
     ReportSpecification,
     ReportStepPole,
     ReportArm,
+    ReportArmLoad,
     ReportArmObject,
     ReportArmResult,
     ReportOverheadWire,
@@ -130,6 +131,14 @@ def _by_key(rows: list[dict], key: str, value: str) -> dict:
     raise ValueError(f"Calculation Service response has no {key} {value}")
 
 
+def _report_wind_case(rows: list[dict] | None) -> dict:
+    """Nilai pada wind case laporan, atau {} bila run lama belum membawanya."""
+    for row in rows or []:
+        if row["code"] == OLD_LIGHTING_POLE_WIND_CASE:
+            return row
+    return {}
+
+
 def _load_row(row: dict) -> ReportLoadRow:
     # kind dari Calculation Service (ARM, DIRECT_OBJECT, ...) ditulis huruf kecil.
     return ReportLoadRow.model_validate({**row, "kind": row["kind"].lower()})
@@ -185,34 +194,54 @@ def _old_lighting_pole_section(position: dict) -> ReportSection:
         rows=[_load_row(r) for r in wind_case["load_rows"]],
         vertical_load_n=position["vertical_fix_load_n"],
         wind_load_n=totals["wind_load_n"],
+        arm_wind_load_n=totals.get("arm_wind_load_n"),
         wind_tension_n=totals["wind_tension_n"],
         horizontal_load_n=totals["resultant_horizontal_load_n"],
         arm_fix_load_moment_nm=totals["arm_fix_load_moment_nm"],
+        arm_fix_load_moment_x_nm=totals.get("arm_fix_load_moment_x_nm"),
+        arm_fix_load_moment_y_nm=totals.get("arm_fix_load_moment_y_nm"),
+        wind_tension_moment_x_nm=totals.get("wind_tension_moment_x_nm"),
+        wind_tension_moment_y_nm=totals.get("wind_tension_moment_y_nm"),
+        ordinary_wind_moment_nm=totals.get("ordinary_wind_moment_nm"),
+        wire_tension_moment_nm=totals.get("wire_tension_moment_nm"),
         combined_moment_x_nm=totals["combined_moment_x_nm"],
         combined_moment_y_nm=totals["combined_moment_y_nm"],
         bending_moment_nm=check["moment_nm"],
         calculated_stress_n_mm2=check["stress_n_mm2"],
         allowable_stress_n_mm2=check["allowable_stress_n_mm2"],
         utilization_ratio=check["utilization_ratio"],
+        limit_ratio=check.get("limit_ratio"),
         status=check_status(check["status"]),
     )
     
+
+def _arm_load(obj: dict) -> ReportArmLoad:
+    wind_case = _report_wind_case(obj.get("wind_cases"))
+    return ReportArmLoad.model_validate({
+        **obj,
+        "projected_area_m2": wind_case.get("projected_area_m2"),
+        "wind_load_n": wind_case.get("wind_load_n"),
+    })
+
 
 def _old_lighting_pole_arm(arm: dict) -> ReportArmResult:
     totals = arm["totals"]
     check = _by_key(arm["checks"], "check", OLD_LIGHTING_POLE_ARM_CHECK)
     return ReportArmResult(
         name=arm["name"],
+        quantity=arm.get("quantity"),
         specification=arm["specification"],
         # Urutan apa adanya: badan lengan lalu objek dari yang terjauh.
-        loads=arm["objects"],
+        loads=[_arm_load(o) for o in arm["objects"]],
         total_fix_load_n=totals["fix_load_n"],
         total_fix_load_moment_nm=totals["fix_load_moment_nm"],
         total_wind_moment_nm=totals["wind_moment_nm"],
+        wind_load_n=_report_wind_case(arm.get("wind_cases")).get("wind_load_n"),
         bending_moment_nm=check["moment_nm"],
         calculated_stress_n_mm2=check["stress_n_mm2"],
         allowable_stress_n_mm2=check["allowable_stress_n_mm2"],
         utilization_ratio=check["utilization_ratio"],
+        limit_ratio=check.get("limit_ratio"),
         status=check_status(check["status"]),
     )
 
@@ -278,6 +307,10 @@ def _old_lighting_pole_report(run: CalculationRun, opening_run: CalculationRun |
         design_wind_speed_m_s=conditions["wind_speed_m_s"],
         wind_pressure_n_m2=conditions["wind_pressure_n_m2"],
         allowable_stress_n_mm2=base.allowable_stress_n_mm2,
+        pole_shape_factor=conditions.get("pole_shape_factor"),
+        arm_object_shape_factor=conditions.get("arm_object_shape_factor"),
+        overhead_wire_shape_factor=conditions.get("overhead_wire_shape_factor"),
+        short_term_allowable_bending_stress_n_mm2=conditions.get("short_term_allowable_bending_stress_n_mm2"),
         geometry=_geometry(run),
         specifications=_specifications(run),
         sections=sections,
