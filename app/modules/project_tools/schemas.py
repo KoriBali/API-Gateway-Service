@@ -114,3 +114,6 @@ class PoleToolSaveResult(CamelBaseModel):
     case_id: str
     run_id: str
     run_status: StatusCalculationRun
+    # Terisi bila isian memuat opening.
+    opening_run_id: str | None = None
+    opening_run_status: StatusCalculationRun | None = None

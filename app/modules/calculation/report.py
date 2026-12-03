@@ -9,6 +9,7 @@ Service); formatter hanya memilih dan menyusun.
 from collections.abc import Callable
 
 from app.database.models.calculation import CalculationRun, PoleKind
+from app.database.models.calculation_object import OpeningPartType
 from app.modules.calculation import builder
 from app.modules.calculation.display import check_status
 from app.modules.calculation.schemas import (
@@ -26,6 +27,10 @@ from app.modules.calculation.schemas import (
     ReportArmResult,
     ReportOverheadWire,
     ReportOverheadWireResult,
+    OpeningDisplayGoverning,
+    ReportBoxOpeningPart,
+    ReportOpeningSummary,
+    ReportRTypeOpeningPart,
     NewJilArm,
     NewJilCheck,
     NewJilConditions,
@@ -224,7 +229,37 @@ def _old_lighting_pole_wire(wire: dict) -> ReportOverheadWireResult:
     )
 
 
-def _old_lighting_pole_report(run: CalculationRun) -> CalculationReport:
+# Kebalikan builder: tipe dan asal momen opening kembali ke enum gateway.
+_OPENING_TYPES = {name: kind for kind, name in builder.ENGINE_OPENING_TYPES.items()}
+_MOMENT_SOURCES = {name: source for source, name in builder.ENGINE_MOMENT_SOURCES.items()}
+
+
+def _opening_part(row: dict) -> ReportBoxOpeningPart | ReportRTypeOpeningPart:
+    opening_type = _OPENING_TYPES[row["opening_type"]]
+    model = ReportBoxOpeningPart if opening_type == OpeningPartType.box else ReportRTypeOpeningPart
+    return model.model_validate({
+        **row,
+        "opening_type": opening_type.value,
+        "moment_source": _MOMENT_SOURCES[row["moment_source"]],
+        "material_name": row["material"],
+        "calculated_stress_n_mm2": row["bending_stress_n_mm2"],
+        "status": check_status(row["status"]),
+    })
+
+
+def _opening_parts(opening_run: CalculationRun | None):
+    """Opening dari run opening milik run laporan. Tanpa run opening: kosong dan None."""
+    if opening_run is None:
+        return [], None
+    data = opening_run.result_snapshot["data"]
+    summary = ReportOpeningSummary(
+        status=check_status(data["summary"]["status"]),
+        governing=OpeningDisplayGoverning.model_validate(data["summary"]["governing"]),
+    )
+    return [_opening_part(row) for row in data["opening_parts"]], summary
+
+
+def _old_lighting_pole_report(run: CalculationRun, opening_run: CalculationRun | None = None) -> CalculationReport:
     data = run.result_snapshot["data"]
     context = run.input_snapshot["context"]
     conditions = data["conditions"]
@@ -233,6 +268,7 @@ def _old_lighting_pole_report(run: CalculationRun) -> CalculationReport:
     positions = sorted(data["evaluated_positions"], key=lambda p: p["evaluated_position_m"], reverse=True)
     sections = [_old_lighting_pole_section(p) for p in positions]
     base = sections[-1]
+    opening_parts, opening_summary = _opening_parts(opening_run)
     return CalculationReport(
         run_id=run.id,
         template=OLD_LIGHTING_POLE_TEMPLATE,
@@ -253,6 +289,8 @@ def _old_lighting_pole_report(run: CalculationRun) -> CalculationReport:
             bending_moment_nm=base.bending_moment_nm,
         ),
         overall=ReportOverallCheck.model_validate({**data["summary"]["governing"], "status": run.status}),
+        opening_parts=opening_parts,
+        opening_summary=opening_summary,
     )
 
 
@@ -329,7 +367,8 @@ def _new_jil_arm(arm: dict) -> NewJilArm:
     })
 
 
-def _new_jil_report(run: CalculationRun) -> NewJilReport:
+def _new_jil_report(run: CalculationRun, opening_run: CalculationRun | None = None) -> NewJilReport:
+    # Design standard 7 belum punya perhitungan opening, jadi opening_run selalu None.
     data = run.result_snapshot["data"]
     context = run.input_snapshot["context"]
     conditions = data["conditions"]
@@ -366,16 +405,17 @@ def _new_jil_report(run: CalculationRun) -> NewJilReport:
 Report = CalculationReport | NewJilReport
 
 # Kunci = design_standards.code yang tercatat di input_snapshot run.
-REPORT_TEMPLATES: dict[int, Callable[[CalculationRun], Report]] = {
+REPORT_TEMPLATES: dict[int, Callable[[CalculationRun, CalculationRun | None], Report]] = {
     3: _old_lighting_pole_report,
     7: _new_jil_report,
 }
 
 
-def format_report(run: CalculationRun) -> Report:
-    """Hanya untuk run ok atau ng. Run failed tidak punya result_snapshot."""
+def format_report(run: CalculationRun, opening_run: CalculationRun | None = None) -> Report:
+    """Hanya untuk run ok atau ng. Run failed tidak punya result_snapshot.
+    opening_run: run opening milik run ini, bila ada dan tidak failed."""
     code = run.input_snapshot["context"]["design_standard_code"]
     template = REPORT_TEMPLATES.get(code)
     if template is None:
         raise ReportTemplateUnavailable(code)
-    return template(run)
+    return template(run, opening_run)

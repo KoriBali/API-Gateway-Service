@@ -1,21 +1,27 @@
 """Project Tools calculation pole: Hitung dan preview laporan tanpa request dan tanpa
 menyimpan apa pun, lalu Simpan satu alur ke request yang sudah ada.
 
-"pole" = perhitungan primary (tiang). Perhitungan secondary kelak memakai path sendiri.
+"pole" = perhitungan primary (tiang). Opening ikut dihitung di path yang sama bila isian
+memuatnya, atas payload tiang yang sama.
 """
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
 from app.core.security import CurrentUser, require_roles
-from app.database.models.calculation import CalculationRun, PoleKind
+from app.database.models.calculation import CalculationRun, CalculationRunType, PoleKind
 from app.database.models.workflow import WorkType
 from app.modules.assignment import permissions as assignment_permissions
 from app.modules.assignment.repository import AssignmentRepository
 from app.modules.calculation import builder, report
 from app.modules.calculation.repository import CalculationCaseRepository
 from app.database.models.master import PoleStandardType
-from app.modules.calculation.routers.runs import calculate_on_engine, ensure_calculable
+from app.modules.calculation.routers.runs import (
+    calculate_on_engine,
+    calculate_openings_on_engine,
+    ensure_calculable,
+    ensure_openings_calculable,
+)
 from app.modules.calculation.schemas import CalculateResult
 from app.modules.case import permissions as case_permissions
 from app.modules.intake.repository import RequestRepository
@@ -94,6 +100,7 @@ async def _prepare(db: AsyncSession, payload: PoleToolSession):
     height, ground_position, material_names = await _validate_pole_input(db, payload.input)
     # Tanpa height: kelengkapan geometri katalog tidak relevan, geometri dari body.
     ensure_calculable(payload.conditions, design_standard)
+    ensure_openings_calculable(payload.input.opening_parts, design_standard, payload.input.step_poles)
     engine_request = builder.build_pole_request(
         design_standard_code=design_standard.code,
         conditions=payload.conditions,
@@ -139,9 +146,15 @@ async def calculate_pole(
     actor: CurrentUser = Depends(_TOOL_ROLE),
 ):
     _, _, _, engine_request = await _prepare(db, payload)
-    run_status, _, _, result_display = await calculate_on_engine(engine_request, f"pole tool by {actor.id}")
+    ref = f"pole tool by {actor.id}"
+    run_status, _, _, result_display = await calculate_on_engine(engine_request, ref)
+    opening_display = None
+    if payload.input.opening_parts:
+        _, _, _, opening_display = await calculate_openings_on_engine(
+            builder.build_opening_request(engine_request, payload.input.opening_parts), ref,
+        )
     return success_response(
-        data=CalculateResult(status=run_status, display=result_display),
+        data=CalculateResult(status=run_status, display=result_display, opening=opening_display),
         message="Calculation completed",
     )
 
@@ -155,15 +168,22 @@ async def preview_pole_report(
     actor: CurrentUser = Depends(_TOOL_ROLE),
 ):
     height, ground_position, design_standard, engine_request = await _prepare(db, payload)
-    run_status, _, result_body, _ = await calculate_on_engine(engine_request, f"pole tool by {actor.id}")
+    ref = f"pole tool by {actor.id}"
+    run_status, _, result_body, _ = await calculate_on_engine(engine_request, ref)
     # Run sementara, tidak pernah ditambahkan ke sesi: formatter laporan membaca bentuk run.
     preview_run = CalculationRun(
         status=run_status,
         input_snapshot=_input_snapshot(payload, engine_request, design_standard, height, ground_position),
         result_snapshot=result_body,
     )
+    preview_opening_run = None
+    if payload.input.opening_parts:
+        opening_status, _, opening_body, _ = await calculate_openings_on_engine(
+            builder.build_opening_request(engine_request, payload.input.opening_parts), ref,
+        )
+        preview_opening_run = CalculationRun(status=opening_status, result_snapshot=opening_body)
     try:
-        data = report.format_report(preview_run)
+        data = report.format_report(preview_run, preview_opening_run)
     except report.ReportTemplateUnavailable:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -210,10 +230,13 @@ async def save_pole(
             },
         )
 
-    # Hitung, tanpa kunci. Gagal = tidak ada yang tersimpan (422 / 503).
-    run_status, utilization_ratio, result_body, _ = await calculate_on_engine(
-        engine_request, f"pole tool save by {actor.id}",
-    )
+    # Hitung, tanpa kunci. Gagal = tidak ada yang tersimpan (422 / 503), termasuk opening.
+    ref = f"pole tool save by {actor.id}"
+    run_status, utilization_ratio, result_body, _ = await calculate_on_engine(engine_request, ref)
+    opening_request = None
+    if payload.input.opening_parts:
+        opening_request = builder.build_opening_request(engine_request, payload.input.opening_parts)
+        opening_status, opening_ratio, opening_body, _ = await calculate_openings_on_engine(opening_request, ref)
 
     # Tulis dalam SATU transaksi. Repository dipanggil commit=False; create_run
     # di akhir yang commit. Penolakan di bagian ini membuang semua tulisan (sesi ditutup
@@ -261,12 +284,22 @@ async def save_pole(
         )
 
     request_id, case_id = req.id, case.id
+    input_snapshot = _input_snapshot(payload, engine_request, design_standard, height, ground_position)
+    # Run terakhir yang ditulis menutup seluruh transaksi Simpan (commit).
     run = await CalculationCaseRepository.create_run(
         db, case_id=case_id, run_by_user_id=actor.id, status=run_status,
-        utilization_ratio=utilization_ratio,
-        input_snapshot=_input_snapshot(payload, engine_request, design_standard, height, ground_position),
-        result_snapshot=result_body, error_snapshot=None,
-    )  # commit: menutup seluruh transaksi Simpan
+        utilization_ratio=utilization_ratio, input_snapshot=input_snapshot,
+        result_snapshot=result_body, error_snapshot=None, commit=opening_request is None,
+    )
+    opening_run = None
+    if opening_request is not None:
+        opening_run = await CalculationCaseRepository.create_run(
+            db, case_id=case_id, run_by_user_id=actor.id, status=opening_status,
+            utilization_ratio=opening_ratio,
+            input_snapshot={"engine_request": opening_request, "context": input_snapshot["context"]},
+            result_snapshot=opening_body, error_snapshot=None,
+            run_type=CalculationRunType.opening, parent_run_id=run.id,
+        )
 
     saved = await RequestRepository.get_by_id(db, request_id)
     return success_response(
@@ -278,6 +311,8 @@ async def save_pole(
             case_id=case_id,
             run_id=run.id,
             run_status=run.status,
+            opening_run_id=opening_run.id if opening_run is not None else None,
+            opening_run_status=opening_run.status if opening_run is not None else None,
         ),
         status_code=status.HTTP_201_CREATED,
         message="Project tool saved to request",

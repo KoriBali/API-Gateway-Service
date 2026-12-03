@@ -71,7 +71,9 @@ class StatusCalculationRun(str, enum.Enum):
 
 
 class CalculationRunType(str, enum.Enum):
+    """pole = perhitungan tiang. opening = perhitungan opening atas run pole induknya."""
     pole = "pole"
+    opening = "opening"
 
 
 
@@ -252,7 +254,8 @@ class CalculationCase(Base):
     calculation_openings: Mapped[list["CalculationOpening"]] = relationship(
         back_populates="calculation_case",
         cascade="all, delete-orphan",
-        passive_deletes=True
+        passive_deletes=True,
+        order_by="CalculationOpening.name",
     )
 
     calculation_foundations: Mapped[list["CalculationFoundation"]] = relationship(
@@ -360,8 +363,9 @@ class CalculationRun(Base):
             ondelete="CASCADE",
             onupdate="CASCADE",
         ),
+        # pole tanpa induk; perhitungan lain selalu menunjuk run pole induknya.
         CheckConstraint(
-            "run_type <> 'pole' OR parent_run_id IS NULL",
+            "(run_type = 'pole') = (parent_run_id IS NULL)",
             name="run_type_parent",
         ),
         # failed tepat bila hasil kosong dan rincian penolakan terisi.

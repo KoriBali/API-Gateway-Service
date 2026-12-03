@@ -13,6 +13,7 @@ from app.utils.message_response import get_message_by_unique_code
 # Berbeda dari forward(): pemanggil butuh kode status dan body apa adanya
 # penolakan payload (4xx) disimpan sebagai run failed, bukan diteruskan sebagai error.
 POLE_CALCULATE_PATH = "/api/pole/calculate"
+OPENING_PART_CALCULATE_PATH = "/api/opening-part/calculate"
 
 
 class EngineUnavailable(Exception):
