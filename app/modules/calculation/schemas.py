@@ -412,7 +412,8 @@ class ReportLoadRow(CamelBaseModel):
 
 
 class ReportSection(CamelBaseModel):
-    """Pemeriksaan tiang di satu posisi cek pada wind case laporan."""
+    """Pemeriksaan tiang di satu posisi cek pada wind case laporan. Field bertipe opsional
+    bernilai None untuk run yang dihitung sebelum Calculation Service mengirimnya."""
     evaluated_position_m: float
     pole_name: str
     material_name: str
@@ -422,15 +423,27 @@ class ReportSection(CamelBaseModel):
     rows: list[ReportLoadRow]
     vertical_load_n: float
     wind_load_n: float
+    # Beban angin seluruh lengan.
+    arm_wind_load_n: float | None = None
     wind_tension_n: float
     horizontal_load_n: float
     arm_fix_load_moment_nm: float
+    arm_fix_load_moment_x_nm: float | None = None
+    arm_fix_load_moment_y_nm: float | None = None
+    wind_tension_moment_x_nm: float | None = None
+    wind_tension_moment_y_nm: float | None = None
+    # Rumus spreadsheet asal: momen angin = combined_moment_x_nm, momen tension kawat =
+    # |combined_moment_y_nm| - arm_fix_load_moment_nm. Murni hanya bila semua kawat dan
+    # lengan terpasang 0 derajat; selain itu tercampur komponen sumbu lain.
+    ordinary_wind_moment_nm: float | None = None
+    wire_tension_moment_nm: float | None = None
     combined_moment_x_nm: float
     combined_moment_y_nm: float
     bending_moment_nm: float
     calculated_stress_n_mm2: float
     allowable_stress_n_mm2: float
     utilization_ratio: float
+    limit_ratio: float | None = None
     status: CheckStatus
 
 
@@ -571,20 +584,30 @@ class ReportArmLoad(CamelBaseModel):
     horizontal_load_distance_m: float
     fix_load_moment_nm: float
     wind_moment_nm: float
+    # Pada wind case laporan; berbeda dari nilai depan bila lengan tidak terpasang 0 derajat.
+    # None untuk run yang dihitung sebelum Calculation Service mengirimnya.
+    projected_area_m2: float | None = None
+    wind_load_n: float | None = None
 
 
 class ReportArmResult(CamelBaseModel):
-    """Hasil satu lengan. Tidak bergantung posisi cek maupun wind case."""
+    """Hasil satu lengan. Pemeriksaan tidak bergantung posisi cek maupun wind case. Field
+    bertipe opsional bernilai None untuk run yang dihitung sebelum Calculation Service
+    mengirimnya."""
     name: str
+    quantity: int | None = None
     specification: ReportArmSpecification
     loads: list[ReportArmLoad]
     total_fix_load_n: float
     total_fix_load_moment_nm: float
     total_wind_moment_nm: float
+    # Jumlah beban angin objek lengan pada wind case laporan.
+    wind_load_n: float | None = None
     bending_moment_nm: float
     calculated_stress_n_mm2: float
     allowable_stress_n_mm2: float
     utilization_ratio: float
+    limit_ratio: float | None = None
     status: CheckStatus
 
 
@@ -750,6 +773,12 @@ class CalculationReport(CamelBaseModel):
     design_wind_speed_m_s: float
     wind_pressure_n_m2: float
     allowable_stress_n_mm2: float
+    # Dari conditions Calculation Service. None untuk run yang dihitung sebelum dikirim.
+    pole_shape_factor: float | None = None
+    arm_object_shape_factor: float | None = None
+    overhead_wire_shape_factor: float | None = None
+    # Allowable posisi cek pertama pada wind case pertama, seperti spreadsheet asal.
+    short_term_allowable_bending_stress_n_mm2: float | None = None
     geometry: ReportGeometry
     # Step pole dari puncak tertinggi seperti geometry.step_poles, lalu lengan urut nama
     # seperti geometry.arms.
