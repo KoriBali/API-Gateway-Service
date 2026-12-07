@@ -669,7 +669,7 @@ async def _seed_taper_geometry(db):
                     db.add(PoleStandardStepPole(
                         pole_standard_height_id=height.id,
                         material_id=material.id,
-                        name=f"Pole-{number}",
+                        name=f"支柱-{number}",
                         pole_type=PoleType(kind),
                         top_elevation_m=_mm_to_m(top_mm),
                         diameter_lower_mm=diameter_lower,
