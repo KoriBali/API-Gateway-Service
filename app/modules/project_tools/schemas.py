@@ -9,10 +9,10 @@ from typing import Annotated, Literal
 
 from pydantic import Field, field_validator, model_validator
 
-from app.database.models.calculation import StatusCalculationRun
+from app.database.models.calculation import GroundPosition, StatusCalculationRun
 from app.database.models.intake import RequestStatus
 from app.modules.calculation.builder import BASE_ELEVATION_M
-from app.modules.calculation.schemas import CalculationCaseFields, CalculationInput, StepPoleInput
+from app.modules.calculation.schemas import BaseplateInput, CalculationCaseFields, CalculationInput, StepPoleInput
 from app.utils.base_schema import CamelBaseModel
 
 # Skala kolom angka calculation_conditions: Numeric(10, 5).
@@ -51,12 +51,27 @@ class PoleToolInput(CalculationInput):
       dan boleh diubah user.
     - kosong  = tiang custom, tanpa katalog.
 
-    recopyCatalog tidak berlaku: case baru selalu menyalin katalog."""
+    recopyCatalog tidak berlaku: case baru selalu menyalin katalog.
+    Opening Smart dan baseplates hanya diterima di sini."""
+    accepts_project_tool_components = True
+
     pole_standard_height_id: str | None = Field(default=None, min_length=1)
     step_poles: Annotated[list[StepPoleInput], Field(min_length=1)]
     # Elevasi (m) penampang yang dicek, dari dasar tiang.
     evaluated_positions_m: Annotated[list[float], Field(min_length=1)]
     recopy_catalog: Literal[False] = False
+    # Hanya design standard yang punya perhitungan baseplate (builder.BASEPLATE_DESIGN_STANDARDS).
+    baseplates: list[BaseplateInput] = []
+
+    @model_validator(mode="after")
+    def _baseplates(self):
+        names = [b.name for b in self.baseplates]
+        if len(names) != len(set(names)):
+            raise ValueError("baseplates names must be unique")
+        # embedment = tiang ditanam tanpa baseplate.
+        if self.baseplates and self.ground_position == GroundPosition.embedment:
+            raise ValueError("baseplates are not allowed when groundPosition is embedment")
+        return self
 
     @model_validator(mode="after")
     def _step_poles_unique(self):
@@ -117,3 +132,6 @@ class PoleToolSaveResult(CamelBaseModel):
     # Terisi bila isian memuat opening.
     opening_run_id: str | None = None
     opening_run_status: StatusCalculationRun | None = None
+    # Terisi bila isian memuat baseplate.
+    baseplate_run_id: str | None = None
+    baseplate_run_status: StatusCalculationRun | None = None

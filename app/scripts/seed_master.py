@@ -201,7 +201,7 @@ TAPER_LAMP = {
 TAPER_ARM_NAMES = ("照明アーム1", "照明アーム2")
 TAPER_ARM = {
     "diameter_mm": Decimal("60.5"),
-    "thickness_mm": Decimal("3.8"),
+    "thickness_mm": Decimal("3.2"),
     "total_length_m": Decimal("0.18"),
     "exposed_length_m": Decimal("0.18"),
 }

@@ -14,6 +14,9 @@ from app.utils.message_response import get_message_by_unique_code
 # penolakan payload (4xx) disimpan sebagai run failed, bukan diteruskan sebagai error.
 POLE_CALCULATE_PATH = "/api/pole/calculate"
 OPENING_PART_CALCULATE_PATH = "/api/opening-part/calculate"
+STRUCTURE_CALCULATE_PATH = "/api/structure/calculate"
+# Batas tunggu membaca versi engine: Simpan tidak boleh lama tertahan karena catatan versi.
+ENGINE_VERSION_TIMEOUT_S = 5.0
 
 
 class EngineUnavailable(Exception):
@@ -54,6 +57,26 @@ async def post_engine(path: str, payload: dict) -> EngineResponse:
         logger.error(f"Calculation service returned non-JSON: {response.status_code}")
         raise EngineUnavailable(f"non-JSON response, HTTP {response.status_code}")
     return EngineResponse(status_code=response.status_code, body=body)
+
+
+async def get_engine_version() -> str | None:
+    """engine_version dari GET / Calculation Service, untuk dicatat di run. None bila tidak
+    terbaca karena alasan apa pun: catatan versi tidak boleh menggagalkan Simpan."""
+    try:
+        async with httpx.AsyncClient() as client:
+            response = await client.get(
+                f"{settings.calc_service_url}/",
+                headers=get_internal_service_headers(),
+                timeout=ENGINE_VERSION_TIMEOUT_S,
+            )
+        if response.status_code != 200:
+            logger.warning(f"Engine version unavailable: HTTP {response.status_code}")
+            return None
+        version = response.json().get("engine_version")
+        return version if isinstance(version, str) else None
+    except Exception as e:
+        logger.warning(f"Engine version unavailable: {e!r}")
+        return None
 
 
 

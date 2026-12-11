@@ -6,6 +6,10 @@ hanya memilih dan menyusun, tidak menghitung ulang dan tidak membulatkan.
 """
 from app.modules.calculation import builder
 from app.modules.calculation.schemas import (
+    BaseplateDisplay,
+    BaseplateDisplayCheck,
+    BaseplateDisplayGoverning,
+    BaseplateDisplayItem,
     CalculationDisplay,
     CheckStatus,
     DisplayCheck,
@@ -13,6 +17,8 @@ from app.modules.calculation.schemas import (
     OpeningDisplay,
     OpeningDisplayGoverning,
     OpeningDisplayItem,
+    OverallDisplay,
+    OverallGoverning,
 )
 
 # Teks status lolos dari Calculation Service. Nilai lain dibaca sebagai NG.
@@ -81,4 +87,36 @@ def format_opening_display(result_body: dict) -> OpeningDisplay:
             )
             for row in data["opening_parts"]
         ],
+    )
+
+
+# Kebalikan builder: tipe baseplate Calculation Service kembali ke enum gateway.
+_BASEPLATE_TYPES = {name: kind for kind, name in builder.ENGINE_BASEPLATE_TYPES.items()}
+
+
+def format_baseplate_display(result_body: dict) -> BaseplateDisplay:
+    """Hasil baseplate per baseplate, urut sama dengan jawaban. Status disalin apa adanya."""
+    run_status, _ = builder.read_baseplate_summary(result_body)
+    data = result_body["data"]
+    return BaseplateDisplay(
+        status=run_status.value,
+        governing=BaseplateDisplayGoverning.model_validate(data["summary"]["governing"]),
+        items=[
+            BaseplateDisplayItem(
+                name=row["name"],
+                baseplate_type=_BASEPLATE_TYPES[row["baseplate_type"]],
+                status=row["status"],
+                checks=[BaseplateDisplayCheck.model_validate(c) for c in row["checks"]],
+            )
+            for row in data["baseplates"]
+        ],
+    )
+
+
+def format_overall_display(structure_body: dict) -> OverallDisplay:
+    """summary jawaban structure: status gabungan dan pengecekan penentu semua komponen."""
+    summary = structure_body["data"]["summary"]
+    return OverallDisplay(
+        status=check_status(summary["status"]),
+        governing=OverallGoverning.model_validate(summary["governing"]),
     )

@@ -1,4 +1,4 @@
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, ClassVar, Literal
 
 from pydantic import Field, StringConstraints, model_validator, field_validator
 
@@ -12,8 +12,17 @@ from app.database.models.calculation import (
     PoleKind,
     StatusCalculationRun,
 )
-from app.database.models.calculation_object import OpeningMomentSource, OpeningPartType
+from app.database.models.calculation_object import (
+    CalculationBasePlateType,
+    OpeningMomentSource,
+    OpeningPartType,
+)
 from app.database.models.geometry import ObjectKind, PoleType
+from app.modules.calculation.builder import (
+    CONCRETE_STRENGTHS_N_MM2,
+    RIB_ANGLE_BASEPLATE_TYPES,
+    SQUARE_BASEPLATE_TYPES,
+)
 
 
 
@@ -188,24 +197,96 @@ class OpeningPartInput(CamelBaseModel):
     box_width_mm: float | None = Field(default=None, gt=0)
     box_dehaba_mm: float | None = Field(default=None, gt=0)
     box_thickness_mm: float | None = Field(default=None, gt=0)
+    # Smart saja.
+    flat_bar_thickness_mm: float | None = Field(default=None, gt=0)
+    flat_bar_length_mm: float | None = Field(default=None, gt=0)
+    flat_bar_distance_mm: float | None = Field(default=None, gt=0)
 
     @model_validator(mode="after")
     def _type_dimensions(self):
         # Sama dengan CHECK opening_type_dimensions, supaya ditolak 422 sebelum ke engine/DB.
         box = (self.box_width_mm, self.box_dehaba_mm, self.box_thickness_mm)
+        flat_bar = (self.flat_bar_thickness_mm, self.flat_bar_length_mm, self.flat_bar_distance_mm)
+        kind = self.opening_type.value
         if self.opening_type == OpeningPartType.box:
             if any(v is None for v in box):
                 raise ValueError("box openings require boxWidthMm, boxDehabaMm and boxThicknessMm")
             if self.box_thickness_mm * 2 >= self.box_width_mm:
                 raise ValueError("boxThicknessMm x 2 must be smaller than boxWidthMm")
         elif any(v is not None for v in box):
-            raise ValueError("r_type openings cannot have boxWidthMm, boxDehabaMm or boxThicknessMm")
+            raise ValueError(f"{kind} openings cannot have boxWidthMm, boxDehabaMm or boxThicknessMm")
+        if self.opening_type == OpeningPartType.smart:
+            if any(v is None for v in flat_bar):
+                raise ValueError("smart openings require flatBarThicknessMm, flatBarLengthMm and flatBarDistanceMm")
+            if self.flat_bar_thickness_mm * 2 >= self.flat_bar_distance_mm:
+                raise ValueError("flatBarThicknessMm x 2 must be smaller than flatBarDistanceMm")
+        elif any(v is not None for v in flat_bar):
+            raise ValueError(f"{kind} openings cannot have flatBarThicknessMm, flatBarLengthMm or flatBarDistanceMm")
+        return self
+
+
+
+
+class BaseplateInput(CamelBaseModel):
+    """Satu baseplate di dasar tiang. Momen dan diameter tiang diambil Calculation Service
+    dari perhitungan tiang di 0 m."""
+    name: ObjectName
+    baseplate_type: CalculationBasePlateType
+    # Square saja.
+    width_mm: float | None = Field(default=None, gt=0)
+    bolt_pitch_mm: float | None = Field(default=None, gt=0)
+    # Round saja.
+    diameter_mm: float | None = Field(default=None, gt=0)
+    pitch_circle_diameter_mm: float | None = Field(default=None, gt=0)
+    plate_thickness_mm: float = Field(gt=0)
+    bolt_diameter_mm: float = Field(gt=0)
+    # Wajib dan selalu dikirim, supaya nilai bawaan Calculation Service tidak pernah dipakai.
+    concrete_strength_n_mm2: float
+    # 8 rib saja, wajib dengan alasan yang sama.
+    rib_angle_deg: float | None = Field(default=None, gt=0, lt=180)
+
+    @field_validator("concrete_strength_n_mm2")
+    @classmethod
+    def _concrete_strength(cls, value: float) -> float:
+        if value not in CONCRETE_STRENGTHS_N_MM2:
+            raise ValueError(f"must be one of {', '.join(map(str, CONCRETE_STRENGTHS_N_MM2))}")
+        return value
+
+    @model_validator(mode="after")
+    def _type_dimensions(self):
+        # Sama dengan CHECK baseplate_type_dimensions dan baseplate_rib_angle, ditambah aturan
+        # ukuran kontrak, supaya ditolak 422 sebelum ke engine/DB.
+        kind = self.baseplate_type.value
+        square = (self.width_mm, self.bolt_pitch_mm)
+        round_ = (self.diameter_mm, self.pitch_circle_diameter_mm)
+        if self.baseplate_type in SQUARE_BASEPLATE_TYPES:
+            if any(v is None for v in square):
+                raise ValueError(f"{kind} baseplates require widthMm and boltPitchMm")
+            if any(v is not None for v in round_):
+                raise ValueError(f"{kind} baseplates cannot have diameterMm or pitchCircleDiameterMm")
+            if self.bolt_pitch_mm >= self.width_mm:
+                raise ValueError("boltPitchMm must be smaller than widthMm")
+        else:
+            if any(v is None for v in round_):
+                raise ValueError(f"{kind} baseplates require diameterMm and pitchCircleDiameterMm")
+            if any(v is not None for v in square):
+                raise ValueError(f"{kind} baseplates cannot have widthMm or boltPitchMm")
+            if self.pitch_circle_diameter_mm >= self.diameter_mm:
+                raise ValueError("pitchCircleDiameterMm must be smaller than diameterMm")
+        if self.baseplate_type in RIB_ANGLE_BASEPLATE_TYPES:
+            if self.rib_angle_deg is None:
+                raise ValueError(f"{kind} baseplates require ribAngleDeg")
+        elif self.rib_angle_deg is not None:
+            raise ValueError(f"{kind} baseplates cannot have ribAngleDeg")
         return self
 
 
 class CalculationInput(CamelBaseModel):
     """Isian satu halaman perhitungan tiang standard: pilihan tinggi dan beban tiang.
-    Selain tiang, semuanya boleh kosong. Step pole tidak diterima: dari katalog pilihan tinggi."""
+    Selain tiang, semuanya boleh kosong. Step pole tidak diterima: dari katalog pilihan tinggi.
+    Opening Smart dan baseplate hanya bisa dihitung di Project Tools (PoleToolInput)."""
+    # True di Project Tools: opening Smart dan baseplates diterima.
+    accepts_project_tool_components: ClassVar[bool] = False
     pole_standard_height_id: str
     direct_objects: list[DirectObjectInput]
     overhead_wires: list[OverheadWireInput] = []
@@ -218,6 +299,27 @@ class CalculationInput(CamelBaseModel):
     embedment_length_mm: float | None = Field(default=None, gt=0)
     # Simpan saja: salin ulang step pole dan posisi cek dari katalog walau tinggi tidak berubah.
     recopy_catalog: bool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_baseplates(cls, data):
+        # Field tak dikenal biasanya diabaikan; yang ini ditolak supaya pengirim tahu
+        # baseplate tidak ikut dihitung dan tidak tersimpan.
+        if (
+            not cls.accepts_project_tool_components
+            and isinstance(data, dict)
+            and data.get("baseplates")
+        ):
+            raise ValueError("baseplates can only be calculated in Project Tools yet")
+        return data
+
+    @model_validator(mode="after")
+    def _reject_smart_openings(self):
+        if not self.accepts_project_tool_components and any(
+            o.opening_type == OpeningPartType.smart for o in self.opening_parts
+        ):
+            raise ValueError("smart openings can only be calculated in Project Tools yet")
+        return self
 
     @model_validator(mode="after")
     def _embedment_length(self):
@@ -317,6 +419,23 @@ class OpeningPartRead(CamelBaseModel):
     box_width_mm: float | None = None
     box_dehaba_mm: float | None = None
     box_thickness_mm: float | None = None
+    flat_bar_thickness_mm: float | None = None
+    flat_bar_length_mm: float | None = None
+    flat_bar_distance_mm: float | None = None
+
+
+class BaseplateRead(CamelBaseModel):
+    id: str
+    name: str
+    baseplate_type: CalculationBasePlateType
+    width_mm: float | None = None
+    bolt_pitch_mm: float | None = None
+    diameter_mm: float | None = None
+    pitch_circle_diameter_mm: float | None = None
+    plate_thickness_mm: float
+    bolt_diameter_mm: float
+    concrete_strength_n_mm2: float
+    rib_angle_deg: float | None = None
 
 
 class CalculationCaseDetail(CalculationCaseRead):
@@ -328,6 +447,8 @@ class CalculationCaseDetail(CalculationCaseRead):
     arms: list[ArmRead] = []
     # Dinamai sama dengan body Hitung/Simpan. Dibaca dari relasi calculation_openings.
     opening_parts: list[OpeningPartRead] = Field(default=[], validation_alias="calculation_openings")
+    # Diisi Simpan Project Tools. Dibaca dari relasi calculation_base_plates, urut nama.
+    baseplates: list[BaseplateRead] = Field(default=[], validation_alias="calculation_base_plates")
     # Keterangan, bukan palang. None = bukan tiang standard atau belum pilih tinggi.
     geometry_differs_from_catalog: bool | None = None
 
@@ -389,6 +510,52 @@ class OpeningDisplay(CamelBaseModel):
     status: CheckStatus
     governing: OpeningDisplayGoverning
     items: list[OpeningDisplayItem]
+
+
+class BaseplateDisplayCheck(CamelBaseModel):
+    """anchor_tension atau plate_bending, apa adanya dari Calculation Service."""
+    check: str
+    utilization_ratio: float
+    # Teks Calculation Service: "OK" / "NG". Baseplate OK hanya bila ratio di bawah 1.0.
+    status: str
+
+
+class BaseplateDisplayItem(CamelBaseModel):
+    name: str
+    baseplate_type: CalculationBasePlateType
+    # Teks Calculation Service: "OK" / "NG".
+    status: str
+    checks: list[BaseplateDisplayCheck]
+
+
+class BaseplateDisplayGoverning(CamelBaseModel):
+    name: str
+    check: str
+    utilization_ratio: float
+
+
+class BaseplateDisplay(CamelBaseModel):
+    """Hasil perhitungan baseplate. Terpisah dari status tiang, sama seperti opening."""
+    status: CheckStatus
+    governing: BaseplateDisplayGoverning
+    items: list[BaseplateDisplayItem]
+
+
+class OverallGoverning(CamelBaseModel):
+    """Pengecekan penentu dari semua komponen. Field yang tidak dimiliki komponennya None:
+    opening tanpa check, opening dan baseplate tanpa posisi cek dan wind case."""
+    component: str
+    name: str
+    evaluated_position_m: float | None = None
+    wind_case: str | None = None
+    check: str | None = None
+    utilization_ratio: float
+
+
+class OverallDisplay(CamelBaseModel):
+    """Status gabungan tiang, opening, dan baseplate: NG bila salah satu NG."""
+    status: CheckStatus
+    governing: OverallGoverning
 
 
 
@@ -668,6 +835,35 @@ class ReportOpeningRTypeSection(CamelBaseModel):
     section_modulus_y2_cm3: float
 
 
+class ReportOpeningSmartGeometry(CamelBaseModel):
+    outer_radius_mm: float
+    inner_radius_mm: float
+    flat_bar_crossing_x_mm: float
+    upper_flat_bar_crossing_y_mm: float
+    lower_flat_bar_crossing_y_mm: float
+    opening_half_angle_rad: float
+    pole_after_cut_centroid_x_mm: float
+    flat_bar_centroid_x_mm: float
+    upper_flat_bar_centroid_y_mm: float
+    lower_flat_bar_centroid_y_mm: float
+    pole_after_cut_area_mm2: float
+    flat_bar_area_mm2: float
+    combined_centroid_x_mm: float
+    distance_to_flat_bar_edge_mm: float
+    distance_to_pole_edge_mm: float
+
+
+class ReportOpeningSmartSection(CamelBaseModel):
+    outer_distance_x_mm: float
+    outer_distance_y1_mm: float
+    outer_distance_y2_mm: float
+    moment_of_inertia_x_cm4: float
+    moment_of_inertia_y_cm4: float
+    section_modulus_zx_cm3: float
+    section_modulus_zy1_cm3: float
+    section_modulus_zy2_cm3: float
+
+
 class ReportOpeningPartBase(CamelBaseModel):
     """Hasil satu opening, apa adanya dari Calculation Service (sudah dibulatkan)."""
     name: str
@@ -709,13 +905,135 @@ class ReportRTypeOpeningPart(ReportOpeningPartBase):
     section_properties: ReportOpeningRTypeSection
 
 
-ReportOpeningPart = Annotated[ReportBoxOpeningPart | ReportRTypeOpeningPart, Field(discriminator="opening_type")]
+class ReportSmartOpeningPart(ReportOpeningPartBase):
+    opening_type: Literal["smart"]
+    flat_bar_thickness_mm: float
+    flat_bar_length_mm: float
+    flat_bar_distance_mm: float
+    geometry: ReportOpeningSmartGeometry
+    section_properties: ReportOpeningSmartSection
+
+
+ReportOpeningPart = Annotated[
+    ReportBoxOpeningPart | ReportRTypeOpeningPart | ReportSmartOpeningPart,
+    Field(discriminator="opening_type"),
+]
 
 
 class ReportOpeningSummary(CamelBaseModel):
     """Status gabungan opening (NG bila ada satu opening NG). Tidak ikut status run tiang."""
     status: CheckStatus
     governing: OpeningDisplayGoverning
+
+
+class ReportBaseplateWindCase(CamelBaseModel):
+    """Arah angin asal momen baseplate."""
+    code: str
+    angle_deg: float
+
+
+class ReportBaseplateSquare4RibGeometry(CamelBaseModel):
+    distance_bolt_to_plate_side_mm: float
+    tension_bolt_to_compression_edge_mm: float
+    plate_lever_arm_l1_mm: float
+    effective_width_b1_mm: float
+    diagonal_width_b2_mm: float
+
+
+class ReportBaseplateSquare8RibGeometry(CamelBaseModel):
+    distance_bolt_to_plate_side_mm: float
+    tension_bolt_to_compression_edge_mm: float
+    rib_distribution_h_mm: float
+    rib_distribution_g_mm: float
+    rib_angle_deg: float
+
+
+class ReportBaseplateRoundGeometry(CamelBaseModel):
+    pole_diameter_at_base_mm: float
+    bolt_to_center_l2_mm: float
+    bolt_to_center_dt_mm: float
+    bolt_to_rib_edge_l1_mm: float
+    rib_edge_width_b1_mm: float
+    rib_to_plate_edge_b2_mm: float
+    plate_outer_radius_a_mm: float
+
+
+class ReportAnchorBolt(CamelBaseModel):
+    total_bolt_count: int
+    tension_side_bolt_count: int
+    cross_section_area_per_bolt_cm2: float
+    tension_force_per_bolt_n: float
+    allowable_adhesion_stress_n_mm2: float
+    calculated_adhesion_length_mm: float
+    minimum_20d_length_mm: float
+    required_minimum_anchor_length_mm: float
+
+
+class ReportBaseplatePlate(CamelBaseModel):
+    bending_effect_value: float
+    # N.mm untuk Square 4 rib, N.m/m untuk tipe lain.
+    bending_effect_unit: str
+
+
+class ReportBaseplateCheck(CamelBaseModel):
+    check: str
+    calculated_stress_n_mm2: float
+    allowable_stress_n_mm2: float
+    utilization_ratio: float
+    limit_ratio: float
+    status: CheckStatus
+
+
+class ReportBaseplateBase(CamelBaseModel):
+    """Hasil satu baseplate, apa adanya dari Calculation Service (sudah dibulatkan).
+    Selalu di dasar tiang (0 m), dengan momen gabungan terbesar dari semua arah yang dihitung."""
+    name: str
+    plate_thickness_mm: float
+    bolt_diameter_mm: float
+    concrete_strength_n_mm2: float
+    evaluation_height_m: float
+    wind_case: ReportBaseplateWindCase
+    pole_name: str
+    pole_diameter_mm: float
+    max_combined_moment_nm: float
+    anchor_bolt: ReportAnchorBolt
+    plate: ReportBaseplatePlate
+    checks: list[ReportBaseplateCheck]
+    status: CheckStatus
+
+
+class ReportSquare4RibBaseplate(ReportBaseplateBase):
+    baseplate_type: Literal["square_4_rib_4_bolt"]
+    width_mm: float
+    bolt_pitch_mm: float
+    geometry: ReportBaseplateSquare4RibGeometry
+
+
+class ReportSquare8RibBaseplate(ReportBaseplateBase):
+    baseplate_type: Literal["square_8_rib_4_bolt", "square_8_rib_8_bolt"]
+    width_mm: float
+    bolt_pitch_mm: float
+    rib_angle_deg: float
+    geometry: ReportBaseplateSquare8RibGeometry
+
+
+class ReportRoundBaseplate(ReportBaseplateBase):
+    baseplate_type: Literal["round_4_rib_4_bolt"]
+    diameter_mm: float
+    pitch_circle_diameter_mm: float
+    geometry: ReportBaseplateRoundGeometry
+
+
+ReportBaseplate = Annotated[
+    ReportSquare4RibBaseplate | ReportSquare8RibBaseplate | ReportRoundBaseplate,
+    Field(discriminator="baseplate_type"),
+]
+
+
+class ReportBaseplateSummary(CamelBaseModel):
+    """Status gabungan baseplate (NG bila ada satu baseplate NG). Tidak ikut status run tiang."""
+    status: CheckStatus
+    governing: BaseplateDisplayGoverning
 
 
 # ===== Header laporan =====
@@ -792,6 +1110,9 @@ class CalculationReport(CamelBaseModel):
     # Kosong bila case tanpa opening, dan untuk run sebelum opening bisa dihitung.
     opening_parts: list[ReportOpeningPart] = []
     opening_summary: ReportOpeningSummary | None = None
+    # Kosong bila case tanpa baseplate, dan untuk run sebelum baseplate bisa dihitung.
+    baseplates: list[ReportBaseplate] = []
+    baseplate_summary: ReportBaseplateSummary | None = None
 
 
 # ===== Laporan New JIL =====
@@ -1055,6 +1376,9 @@ class CalculationRunContext(CamelBaseModel):
     ground_position: GroundPosition
     gl_elevation_m: float | None = None
     embedment_length_mm: float | None = None
+    # Versi engine Calculation Service saat Simpan (GET /). None bila tidak terbaca, dan
+    # untuk run lama.
+    engine_version: str | None = None
 
 
 # Alasan run terbaru tidak lagi menggambarkan isian atau kondisi request (builder.run_stale_causes).
@@ -1068,6 +1392,17 @@ class OpeningRunRead(CamelBaseModel):
     utilization_ratio: float | None = None
     # None untuk run failed.
     display: OpeningDisplay | None = None
+    # Jawaban penolakan Calculation Service. Hanya terisi untuk run failed.
+    error_snapshot: dict[str, Any] | None = None
+
+
+class BaseplateRunRead(CamelBaseModel):
+    """Run baseplate: perhitungan baseplate atas run tiang induknya."""
+    id: str
+    status: StatusCalculationRun
+    utilization_ratio: float | None = None
+    # None untuk run failed.
+    display: BaseplateDisplay | None = None
     # Jawaban penolakan Calculation Service. Hanya terisi untuk run failed.
     error_snapshot: dict[str, Any] | None = None
 
@@ -1088,6 +1423,8 @@ class CalculationRunRead(CamelBaseModel):
     stale_causes: list[StaleCause]
     # Run opening yang dihitung atas run ini. None bila case tanpa opening.
     opening_run: OpeningRunRead | None = None
+    # Run baseplate yang dihitung atas run ini. None bila case tanpa baseplate.
+    baseplate_run: BaseplateRunRead | None = None
 
 
 
@@ -1133,3 +1470,8 @@ class CalculateResult(CamelBaseModel):
     display: CalculationDisplay
     # Hasil opening. None bila isian tanpa opening.
     opening: OpeningDisplay | None = None
+    # Hasil baseplate. None bila isian tanpa baseplate.
+    baseplate: BaseplateDisplay | None = None
+    # Status gabungan semua komponen. Hanya Project Tools design standard 3; selain itu None.
+    # status dan display tetap milik tiang.
+    overall: OverallDisplay | None = None

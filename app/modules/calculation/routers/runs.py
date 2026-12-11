@@ -1,3 +1,5 @@
+from dataclasses import dataclass
+
 from fastapi import APIRouter, Depends, HTTPException, status
 from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -11,6 +13,7 @@ from app.modules.calculation import builder, display, report
 from app.modules.calculation.repository import CalculationCaseRepository, ReportHeaderRepository
 from app.modules.calculation.routers.cases import case_detail
 from app.modules.calculation.schemas import (
+    BaseplateRunRead,
     CalculateResult,
     CalculationInput,
     CalculationRunContext,
@@ -23,7 +26,9 @@ from app.modules.calculation.schemas import (
 from app.services.calculation import (
     OPENING_PART_CALCULATE_PATH,
     POLE_CALCULATE_PATH,
+    STRUCTURE_CALCULATE_PATH,
     EngineUnavailable,
+    get_engine_version,
     post_engine,
 )
 from app.database.models.calculation import CalculationRunType, PoleKind, StatusCalculationRun
@@ -131,6 +136,32 @@ def ensure_openings_calculable(opening_parts, design_standard, step_poles) -> No
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=problem)
 
 
+def ensure_baseplates_calculable(baseplates, design_standard) -> None:
+    """Baseplate hanya untuk design standard yang punya perhitungan baseplate."""
+    if baseplates and design_standard.code not in builder.BASEPLATE_DESIGN_STANDARDS:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "reason": "baseplate_not_calculable",
+                "message": "Baseplates cannot be calculated for this design standard yet",
+            },
+        )
+
+
+async def ensure_case_flow_editable(db: AsyncSession, case) -> None:
+    """Hitung dan Simpan case belum menerima opening Smart dan baseplate. Case yang memuatnya
+    (hasil Simpan Project Tools) hanya bisa dibaca, supaya isian itu tidak hilang tertimpa."""
+    if await CalculationCaseRepository.has_project_tool_components(db, case.id):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "reason": "case_has_project_tool_components",
+                "message": "This case has smart openings or baseplates saved from Project Tools; "
+                           "it can only be read here",
+            },
+        )
+
+
 def catalog_pole_request(*, conditions, design_standard, height, payload: CalculationInput, material_names) -> dict:
     """Payload engine untuk Hitung tanpa salinan case: geometri dibaca dari katalog saat itu juga.
     material_names = hasil validate_pole_input untuk height dan payload yang sama"""
@@ -192,6 +223,66 @@ async def calculate_openings_on_engine(opening_request: dict, ref: str):
     return opening_status, utilization_ratio, response.body, opening_display
 
 
+@dataclass
+class EngineRun:
+    """Satu bagian hasil Calculation Service yang siap ditulis sebagai run."""
+    status: StatusCalculationRun
+    utilization_ratio: float
+    # Berbentuk sama dengan jawaban endpoint bagian itu ({"success", "data"}).
+    result_body: dict
+
+
+@dataclass
+class StructureCalculation:
+    """Hasil satu panggilan structure: tampilan Hitung dan bahan run per bagian."""
+    result: CalculateResult
+    pole: EngineRun
+    opening: EngineRun | None
+    baseplate: EngineRun | None
+
+
+async def calculate_structure_on_engine(structure_request: dict, ref: str) -> StructureCalculation:
+    """Hitung tiang, opening, dan baseplate dalam satu panggilan tanpa menyimpan apa pun.
+    All or nothing: satu bagian ditolak = 422 engine_rejected, dengan path error tiang tanpa
+    awalan pole_request. (sama dengan POST /api/pole/calculate). Engine tidak tersedia atau
+    jawaban tidak dikenali: 503."""
+    try:
+        response = await post_engine(STRUCTURE_CALCULATE_PATH, structure_request)
+        if response.status_code == 422:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail={
+                    "reason": "engine_rejected",
+                    "engineResponse": builder.strip_pole_error_prefix(response.body),
+                },
+            )
+        pole_body, opening_body, baseplate_body = builder.split_structure_response(response.body)
+        pole = EngineRun(*builder.read_summary(pole_body), pole_body)
+        opening = (
+            EngineRun(*builder.read_opening_summary(opening_body), opening_body)
+            if opening_body is not None else None
+        )
+        baseplate = (
+            EngineRun(*builder.read_baseplate_summary(baseplate_body), baseplate_body)
+            if baseplate_body is not None else None
+        )
+        result = CalculateResult(
+            status=pole.status,
+            display=display.format_display(pole_body),
+            opening=display.format_opening_display(opening_body) if opening is not None else None,
+            baseplate=display.format_baseplate_display(baseplate_body) if baseplate is not None else None,
+            overall=display.format_overall_display(response.body),
+        )
+    except (EngineUnavailable, KeyError, TypeError, ValueError) as e:
+        logger.error(f"Structure calculate failed for {ref}: {e!r}")
+        reason = builder.RunSkipReason.engine_unavailable
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"reason": reason.value, "message": builder.RUN_SKIP_MESSAGES[reason]},
+        )
+    return StructureCalculation(result=result, pole=pole, opening=opening, baseplate=baseplate)
+
+
 def _opening_run_read(run) -> OpeningRunRead:
     return OpeningRunRead(
         id=run.id,
@@ -202,7 +293,17 @@ def _opening_run_read(run) -> OpeningRunRead:
     )
 
 
-def _run_read(run, stale_causes: list[str], opening_run=None) -> CalculationRunRead:
+def _baseplate_run_read(run) -> BaseplateRunRead:
+    return BaseplateRunRead(
+        id=run.id,
+        status=run.status,
+        utilization_ratio=run.utilization_ratio,
+        display=display.format_baseplate_display(run.result_snapshot) if run.result_snapshot is not None else None,
+        error_snapshot=run.error_snapshot,
+    )
+
+
+def _run_read(run, stale_causes: list[str], opening_run=None, baseplate_run=None) -> CalculationRunRead:
     """Run beserta tampilan hasilnya, disusun saat dibaca. Snapshot mentah tidak dikirim."""
     return CalculationRunRead(
         id=run.id,
@@ -215,6 +316,7 @@ def _run_read(run, stale_causes: list[str], opening_run=None) -> CalculationRunR
         error_snapshot=run.error_snapshot,
         stale_causes=stale_causes,
         opening_run=_opening_run_read(opening_run) if opening_run is not None else None,
+        baseplate_run=_baseplate_run_read(baseplate_run) if baseplate_run is not None else None,
     )
 
 
@@ -229,6 +331,7 @@ async def calculate_case(
     actor: CurrentUser = Depends(_WORKER_ROLE),
 ):
     case = await _load_case(db, request_id, case_id, actor)
+    await ensure_case_flow_editable(db, case)
     # Ground position dan panjang tanam divalidasi tetapi tidak dipakai: tidak dikirim ke engine.
     height, _, material_names,conditions, design_standard = await _load_calculation_inputs(db, case, payload)
     ensure_calculable(conditions, design_standard, height)
@@ -262,6 +365,7 @@ async def save_and_run(
 ):
     case = await _load_case(db, request_id, case_id, actor, for_update=True)
     case_permissions.ensure_owner(actor, case)
+    await ensure_case_flow_editable(db, case)
     height, ground_position, _, conditions, design_standard = await _load_calculation_inputs(db, case, payload)
 
     # Transaksi 1: input. Tetap tersimpan apa pun hasil perhitungannya.
@@ -300,6 +404,7 @@ async def save_and_run(
         "context": builder.build_context(
             conditions=conditions, design_standard=design_standard, height=height,
             ground_position=ground_position, embedment_length_mm=payload.embedment_length_mm,
+            engine_version=await get_engine_version(),
         ),
     }
 
@@ -372,8 +477,9 @@ async def get_latest_run(
         return success_response(data=None, message="The case has no calculation run yet")
     conditions = await RequestRepository.get_conditions(db, WorkType.calculation, case.request_id)
     opening_run = await CalculationCaseRepository.opening_run_of(db, run.id)
+    baseplate_run = await CalculationCaseRepository.baseplate_run_of(db, run.id)
     return success_response(
-        data=_run_read(run, builder.run_stale_causes(case, run, conditions), opening_run),
+        data=_run_read(run, builder.run_stale_causes(case, run, conditions), opening_run, baseplate_run),
         message="Latest calculation run retrieved",
     )
 
@@ -422,8 +528,17 @@ async def get_case_report(
                 "message": "The opening calculation of the latest run failed; fix the opening parts and save again",
             },
         )
+    baseplate_run = await CalculationCaseRepository.baseplate_run_of(db, run.id)
+    if baseplate_run is not None and baseplate_run.status == StatusCalculationRun.failed:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "reason": "baseplate_run_failed",
+                "message": "The baseplate calculation of the latest run failed; fix the baseplates and save again",
+            },
+        )
     try:
-        data = report.format_report(run, opening_run)
+        data = report.format_report(run, opening_run, baseplate_run)
     except report.ReportTemplateUnavailable:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,

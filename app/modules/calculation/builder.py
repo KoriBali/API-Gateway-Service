@@ -1,4 +1,4 @@
-"""Penyusun payload POST /api/pole/calculate dan pembaca status run.
+"""Penyusun payload Calculation Service (pole, opening part, structure) dan pembaca status run.
 
 Fungsi murni: tidak membaca DB dan tidak memanggil Calculation Service, supaya
 Hitung dan Simpan memakai kode yang sama persis. Kolom geometri
@@ -8,7 +8,11 @@ import enum
 from decimal import Decimal
 
 from app.database.models.calculation import GroundPosition, PoleKind, StatusCalculationRun
-from app.database.models.calculation_object import OpeningMomentSource, OpeningPartType
+from app.database.models.calculation_object import (
+    CalculationBasePlateType,
+    OpeningMomentSource,
+    OpeningPartType,
+)
 from app.database.models.geometry import ObjectKind, PoleType
 from app.database.models.master import PoleHeightGroundPosition
 
@@ -49,7 +53,11 @@ def resolve_ground_position(height, requested: GroundPosition | None) -> GroundP
 # Nama jenis di kontrak Calculation Service. Dipakai juga laporan untuk membaca balik snapshot.
 ENGINE_POLE_TYPES = {PoleType.taper: "Taper", PoleType.straight: "Straight"}
 ENGINE_OBJECT_TYPES = {ObjectKind.omni: "Omni", ObjectKind.directional: "Directional"}
-ENGINE_OPENING_TYPES = {OpeningPartType.box: "BOX", OpeningPartType.r_type: "R_TYPE"}
+ENGINE_OPENING_TYPES = {
+    OpeningPartType.box: "BOX",
+    OpeningPartType.r_type: "R_TYPE",
+    OpeningPartType.smart: "SMART",
+}
 ENGINE_MOMENT_SOURCES = {
     OpeningMomentSource.lowest_evaluated_height: "LOWEST_EVALUATED_HEIGHT",
     OpeningMomentSource.actual_opening_height: "ACTUAL_OPENING_HEIGHT",
@@ -59,6 +67,37 @@ ENGINE_MOMENT_SOURCES = {
 OPENING_SCHEMA_VERSION = "1.0"
 # design_standards.code yang punya perhitungan opening di Calculation Service.
 OPENING_DESIGN_STANDARDS = frozenset({3})
+
+ENGINE_BASEPLATE_TYPES = {
+    CalculationBasePlateType.square_4_rib_4_bolt: "SQUARE_4_RIB_4_BOLT",
+    CalculationBasePlateType.square_8_rib_4_bolt: "SQUARE_8_RIB_4_BOLT",
+    CalculationBasePlateType.square_8_rib_8_bolt: "SQUARE_8_RIB_8_BOLT",
+    CalculationBasePlateType.round_4_rib_4_bolt: "ROUND_4_RIB_4_BOLT",
+}
+# Tipe baseplate per bentuk. Square: lebar dan pitch baut. Round: diameter dan PCD.
+SQUARE_BASEPLATE_TYPES = frozenset({
+    CalculationBasePlateType.square_4_rib_4_bolt,
+    CalculationBasePlateType.square_8_rib_4_bolt,
+    CalculationBasePlateType.square_8_rib_8_bolt,
+})
+# Tipe yang punya sudut rib.
+RIB_ANGLE_BASEPLATE_TYPES = frozenset({
+    CalculationBasePlateType.square_8_rib_4_bolt,
+    CalculationBasePlateType.square_8_rib_8_bolt,
+})
+# Kuat tekan beton (N/mm2) yang diterima Calculation Service.
+CONCRETE_STRENGTHS_N_MM2 = (18, 21, 24)
+# Versi kontrak POST /api/baseplate/calculate (juga blok baseplate structure).
+BASEPLATE_SCHEMA_VERSION = "1.0"
+# design_standards.code yang punya perhitungan baseplate di Calculation Service.
+BASEPLATE_DESIGN_STANDARDS = frozenset({3})
+
+# Versi kontrak POST /api/structure/calculate (pembungkus luar; tiap blok punya versinya sendiri).
+STRUCTURE_SCHEMA_VERSION = "1.0"
+# design_standards.code yang dihitung lewat structure (tiang, opening, baseplate satu panggilan).
+STRUCTURE_DESIGN_STANDARDS = frozenset({3})
+# Awalan path error bagian tiang di jawaban 422 structure.
+STRUCTURE_POLE_ERROR_PREFIX = "pole_request."
 
 class RunSkipReason(str, enum.Enum):
     """Alasan Simpan tidak membuat run. Input tetap tersimpan."""
@@ -235,11 +274,12 @@ def build_pole_request(
 
 def build_context(
     *, conditions, design_standard, height, ground_position: GroundPosition,
-    embedment_length_mm: float | None,
+    embedment_length_mm: float | None, engine_version: str | None = None,
 ) -> dict:
     """Bagian context input_snapshot: data gateway yang dipakai menyusun payload, ditambah
     isian laporan yang tidak dikirim (ground position, panjang tanam).
-    height None = tiang custom (Project Tools tanpa pilihan tinggi): kolom pole standard None."""
+    height None = tiang custom (Project Tools tanpa pilihan tinggi): kolom pole standard None.
+    engine_version: versi engine saat Simpan; None bila tidak terbaca atau tanpa Simpan."""
     seismic = seismic_conditions(design_standard.code, conditions)
     return {
         "design_standard_id": design_standard.id,
@@ -261,6 +301,7 @@ def build_context(
             if height is not None and height.gl_elevation_m is not None else None
         ),
         "embedment_length_mm": embedment_length_mm,
+        "engine_version": engine_version,
     }
 
 
@@ -319,8 +360,13 @@ def opening_height_problem(opening_parts, step_poles) -> str | None:
 
 def build_opening_request(pole_request: dict, opening_parts) -> dict:
     """Body POST /api/opening-part/calculate. pole_request = payload tiang yang sama persis
-    dengan run tiangnya, supaya momen opening berasal dari tiang yang sama. Urut nama.
-    Ukuran box hanya dikirim untuk Box: Calculation Service menolak field box pada R-Type."""
+    dengan run tiangnya, supaya momen opening berasal dari tiang yang sama."""
+    return {"pole_request": pole_request, "opening_parts": build_opening_rows(opening_parts)}
+
+
+def build_opening_rows(opening_parts) -> list[dict]:
+    """Item opening_parts, urut nama. Ukuran box hanya untuk Box dan ukuran flat bar hanya
+    untuk Smart: Calculation Service menolak field milik tipe lain."""
     rows = []
     for opening in sorted(opening_parts, key=lambda o: o.name):
         row = {
@@ -336,8 +382,14 @@ def build_opening_request(pole_request: dict, opening_parts) -> dict:
                 "box_dehaba_mm": _num(opening.box_dehaba_mm),
                 "box_thickness_mm": _num(opening.box_thickness_mm),
             })
+        elif opening.opening_type == OpeningPartType.smart:
+            row.update({
+                "flat_bar_thickness_mm": _num(opening.flat_bar_thickness_mm),
+                "flat_bar_length_mm": _num(opening.flat_bar_length_mm),
+                "flat_bar_distance_mm": _num(opening.flat_bar_distance_mm),
+            })
         rows.append(row)
-    return {"pole_request": pole_request, "opening_parts": rows}
+    return rows
 
 
 def read_opening_summary(result_body: dict) -> tuple[StatusCalculationRun, float]:
@@ -348,3 +400,87 @@ def read_opening_summary(result_body: dict) -> tuple[StatusCalculationRun, float
         raise ValueError(f"Calculation Service answered opening schema {data['schema_version']!r}")
     summary = data["summary"]
     return ENGINE_RUN_STATUSES[summary["status"]], summary["governing"]["utilization_ratio"]
+
+
+# ===== Baseplate =====
+def build_baseplate_rows(baseplates) -> list[dict]:
+    """Item baseplates, urut nama. Ukuran hanya untuk bentuknya (Square: lebar dan pitch,
+    Round: diameter dan PCD), sudut rib hanya untuk 8 rib: Calculation Service menolak field
+    milik tipe lain. Kuat beton dan sudut rib selalu dikirim, supaya nilai bawaan Calculation
+    Service tidak pernah dipakai."""
+    rows = []
+    for plate in sorted(baseplates, key=lambda b: b.name):
+        row = {"name": plate.name, "baseplate_type": ENGINE_BASEPLATE_TYPES[plate.baseplate_type]}
+        if plate.baseplate_type in SQUARE_BASEPLATE_TYPES:
+            row.update({"width_mm": _num(plate.width_mm), "bolt_pitch_mm": _num(plate.bolt_pitch_mm)})
+        else:
+            row.update({
+                "diameter_mm": _num(plate.diameter_mm),
+                "pitch_circle_diameter_mm": _num(plate.pitch_circle_diameter_mm),
+            })
+        row.update({
+            "plate_thickness_mm": _num(plate.plate_thickness_mm),
+            "bolt_diameter_mm": _num(plate.bolt_diameter_mm),
+            "concrete_strength_n_mm2": _num(plate.concrete_strength_n_mm2),
+        })
+        if plate.baseplate_type in RIB_ANGLE_BASEPLATE_TYPES:
+            row["rib_angle_deg"] = _num(plate.rib_angle_deg)
+        rows.append(row)
+    return rows
+
+
+def build_baseplate_request(pole_request: dict, baseplates) -> dict:
+    """Body POST /api/baseplate/calculate, dengan pole_request yang sama persis dengan run tiangnya."""
+    return {"pole_request": pole_request, "baseplates": build_baseplate_rows(baseplates)}
+
+
+def read_baseplate_summary(result_body: dict) -> tuple[StatusCalculationRun, float]:
+    """Status run baseplate dan utilization_ratio pengecekan penentu, apa adanya dari summary.
+    Status disalin, tidak dihitung dari ratio: batas baseplate berbeda dari tiang.
+    Versi kontrak lain atau summary yang tidak dikenali: KeyError atau ValueError."""
+    data = result_body["data"]
+    if data["schema_version"] != BASEPLATE_SCHEMA_VERSION:
+        raise ValueError(f"Calculation Service answered baseplate schema {data['schema_version']!r}")
+    summary = data["summary"]
+    return ENGINE_RUN_STATUSES[summary["status"]], summary["governing"]["utilization_ratio"]
+
+
+# ===== Structure =====
+def build_structure_request(pole_request: dict, opening_parts, baseplates) -> dict:
+    """Body POST /api/structure/calculate. List kosong = bagian itu tidak dihitung."""
+    return {
+        "pole_request": pole_request,
+        "opening_parts": build_opening_rows(opening_parts),
+        "baseplates": build_baseplate_rows(baseplates),
+    }
+
+
+def split_structure_response(result_body: dict) -> tuple[dict, dict | None, dict | None]:
+    """Jawaban structure dipecah menjadi jawaban tiang, opening, dan baseplate, masing-masing
+    berbentuk sama dengan jawaban endpoint terpisahnya ({"success", "data"}), supaya pembaca
+    dan formatter yang sama dipakai. Blok kosong (bagian tidak dihitung) = None.
+    Versi kontrak lain: ValueError."""
+    data = result_body["data"]
+    if data["schema_version"] != STRUCTURE_SCHEMA_VERSION:
+        raise ValueError(f"Calculation Service answered structure schema {data['schema_version']!r}")
+
+    def wrap(block):
+        return None if block is None else {"success": result_body["success"], "data": block}
+
+    return wrap(data["pole"]), wrap(data["opening_part"]), wrap(data["baseplate"])
+
+
+def strip_pole_error_prefix(error_body: dict) -> dict:
+    """Jawaban 422 structure dengan path error tiang tanpa awalan pole_request., sama dengan
+    jawaban POST /api/pole/calculate. Path opening dan baseplate tidak berubah."""
+    errors = error_body.get("errors") if isinstance(error_body, dict) else None
+    if not isinstance(errors, list):
+        return error_body
+    return {
+        **error_body,
+        "errors": [
+            {**e, "field": e["field"].removeprefix(STRUCTURE_POLE_ERROR_PREFIX)}
+            if isinstance(e, dict) and isinstance(e.get("field"), str) else e
+            for e in errors
+        ],
+    }
