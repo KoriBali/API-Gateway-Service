@@ -176,6 +176,7 @@ class OpeningPartType(str, enum.Enum):
     """Tipe opening yang bisa dihitung Calculation Service."""
     box = "box"
     r_type = "r_type"
+    smart = "smart"
 
 
 class OpeningMomentSource(str, enum.Enum):
@@ -190,12 +191,18 @@ class CalculationOpening(Base):
     Calculation Service mengambilnya dari perhitungan tiang di tinggi opening."""
     __tablename__ = "calculation_openings"
     __table_args__ = (
-        # Box: ketiga ukuran box terisi. R-Type: ketiganya kosong.
+        # Box: ketiga ukuran box terisi. Smart: ketiga ukuran flat bar terisi. Ukuran milik
+        # tipe lain selalu kosong; R-Type tanpa keenamnya.
         CheckConstraint(
             "(opening_type = 'box' AND box_width_mm IS NOT NULL AND box_dehaba_mm IS NOT NULL"
-            " AND box_thickness_mm IS NOT NULL)"
+            " AND box_thickness_mm IS NOT NULL AND flat_bar_thickness_mm IS NULL"
+            " AND flat_bar_length_mm IS NULL AND flat_bar_distance_mm IS NULL)"
             " OR (opening_type = 'r_type' AND box_width_mm IS NULL AND box_dehaba_mm IS NULL"
-            " AND box_thickness_mm IS NULL)",
+            " AND box_thickness_mm IS NULL AND flat_bar_thickness_mm IS NULL"
+            " AND flat_bar_length_mm IS NULL AND flat_bar_distance_mm IS NULL)"
+            " OR (opening_type = 'smart' AND box_width_mm IS NULL AND box_dehaba_mm IS NULL"
+            " AND box_thickness_mm IS NULL AND flat_bar_thickness_mm IS NOT NULL"
+            " AND flat_bar_length_mm IS NOT NULL AND flat_bar_distance_mm IS NOT NULL)",
             name="opening_type_dimensions",
         ),
         UniqueConstraint("calculation_case_id", "name", name="uq_calculation_openings_name"),
@@ -222,6 +229,10 @@ class CalculationOpening(Base):
     box_width_mm: Mapped[Decimal | None] = mapped_column(Numeric(10, 5), nullable=True)
     box_dehaba_mm: Mapped[Decimal | None] = mapped_column(Numeric(10, 5), nullable=True)
     box_thickness_mm: Mapped[Decimal | None] = mapped_column(Numeric(10, 5), nullable=True)
+    # Smart saja.
+    flat_bar_thickness_mm: Mapped[Decimal | None] = mapped_column(Numeric(10, 5), nullable=True)
+    flat_bar_length_mm: Mapped[Decimal | None] = mapped_column(Numeric(10, 5), nullable=True)
+    flat_bar_distance_mm: Mapped[Decimal | None] = mapped_column(Numeric(10, 5), nullable=True)
 
     # Child
     calculation_case: Mapped["CalculationCase"] = relationship(
@@ -230,14 +241,51 @@ class CalculationOpening(Base):
 
 
 
-# === Base Plates Type ===
+# === Base Plates Type (drawing) ===
 class BasePlateType(str, enum.Enum):
     four_rib = "four_rib"
     eight_rib = "eight_rib"
 
-# === Base Plate ===
+
+# === Baseplate (perhitungan) ===
+class CalculationBasePlateType(str, enum.Enum):
+    """Tipe baseplate yang bisa dihitung Calculation Service."""
+    square_4_rib_4_bolt = "square_4_rib_4_bolt"
+    square_8_rib_4_bolt = "square_8_rib_4_bolt"
+    square_8_rib_8_bolt = "square_8_rib_8_bolt"
+    round_4_rib_4_bolt = "round_4_rib_4_bolt"
+
+
 class CalculationBasePlate(Base):
+    """Baseplate di dasar tiang yang dihitung. Nama dan satuan kolom mengikuti kontrak
+    POST /api/baseplate/calculate. Momen dan diameter tiang tidak disimpan: Calculation
+    Service mengambilnya dari perhitungan tiang di 0 m."""
     __tablename__ = "calculation_base_plates"
+    __table_args__ = (
+        # Square: lebar dan pitch baut terisi. Round: diameter dan PCD terisi. Ukuran milik
+        # bentuk lain selalu kosong.
+        CheckConstraint(
+            "(baseplate_type IN ('square_4_rib_4_bolt', 'square_8_rib_4_bolt', 'square_8_rib_8_bolt')"
+            " AND width_mm IS NOT NULL AND bolt_pitch_mm IS NOT NULL"
+            " AND diameter_mm IS NULL AND pitch_circle_diameter_mm IS NULL)"
+            " OR (baseplate_type = 'round_4_rib_4_bolt'"
+            " AND width_mm IS NULL AND bolt_pitch_mm IS NULL"
+            " AND diameter_mm IS NOT NULL AND pitch_circle_diameter_mm IS NOT NULL)",
+            name="baseplate_type_dimensions",
+        ),
+        # Sudut rib tepat untuk tipe 8 rib.
+        CheckConstraint(
+            "(baseplate_type IN ('square_8_rib_4_bolt', 'square_8_rib_8_bolt'))"
+            " = (rib_angle_deg IS NOT NULL)",
+            name="baseplate_rib_angle",
+        ),
+        # Kuat tekan beton yang punya tegangan lekat di Calculation Service.
+        CheckConstraint(
+            "concrete_strength_n_mm2 IN (18, 21, 24)",
+            name="baseplate_concrete_strength",
+        ),
+        UniqueConstraint("calculation_case_id", "name", name="uq_calculation_base_plates_name"),
+    )
 
     id: Mapped[str] = mapped_column(
         String, primary_key=True, default=lambda: str(uuid.uuid4())
@@ -247,60 +295,21 @@ class CalculationBasePlate(Base):
         String, ForeignKey('calculation_cases.id', ondelete="CASCADE", onupdate="CASCADE")
     )
 
-    type: Mapped[BasePlateType] = mapped_column(
-        Enum(BasePlateType),
-        nullable=False
+    name: Mapped[str] = mapped_column(String, nullable=False)
+    baseplate_type: Mapped[CalculationBasePlateType] = mapped_column(
+        Enum(CalculationBasePlateType), nullable=False
     )
-
-    base_plate_width: Mapped[Decimal] = mapped_column(
-        Numeric(10, 5),
-        nullable=False
-    )
-
-    anchor_pitch: Mapped[Decimal] = mapped_column(
-        Numeric(10, 5),
-        nullable=False
-    )
-
-    anchor_bolt_diameter: Mapped[Decimal] = mapped_column(
-        Numeric(10, 5),
-        nullable=False
-    )
-
-    base_plate_thickness: Mapped[Decimal] = mapped_column(
-        Numeric(10, 5),
-        nullable=False
-    )
-
-    rib_plate_height: Mapped[Decimal] = mapped_column(
-        Numeric(10, 5),
-        nullable=False
-    )
-
-    rib_plate_length: Mapped[Decimal] = mapped_column(
-        Numeric(10, 5),
-        nullable=False
-    )
-
-    rib_plate_thickness: Mapped[Decimal] = mapped_column(
-        Numeric(10, 5),
-        nullable=False
-    )
-
-    rib_plate_scallop: Mapped[Decimal] = mapped_column(
-        Numeric(10, 5),
-        nullable=False
-    )
-
-    rib_plate_angle: Mapped[Decimal | None] = mapped_column(
-        Numeric(10, 5),
-        nullable=True
-    )
-
-    weld_leg_length: Mapped[Decimal] = mapped_column(
-        Numeric(10, 5),
-        nullable=False
-    )
+    # Square saja.
+    width_mm: Mapped[Decimal | None] = mapped_column(Numeric(10, 5), nullable=True)
+    bolt_pitch_mm: Mapped[Decimal | None] = mapped_column(Numeric(10, 5), nullable=True)
+    # Round saja.
+    diameter_mm: Mapped[Decimal | None] = mapped_column(Numeric(10, 5), nullable=True)
+    pitch_circle_diameter_mm: Mapped[Decimal | None] = mapped_column(Numeric(10, 5), nullable=True)
+    plate_thickness_mm: Mapped[Decimal] = mapped_column(Numeric(10, 5), nullable=False)
+    bolt_diameter_mm: Mapped[Decimal] = mapped_column(Numeric(10, 5), nullable=False)
+    concrete_strength_n_mm2: Mapped[Decimal] = mapped_column(Numeric(10, 5), nullable=False)
+    # 8 rib saja.
+    rib_angle_deg: Mapped[Decimal | None] = mapped_column(Numeric(10, 5), nullable=True)
 
     # Child
     calculation_case: Mapped["CalculationCase"] = relationship(

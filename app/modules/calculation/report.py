@@ -9,7 +9,7 @@ Service); formatter hanya memilih dan menyusun.
 from collections.abc import Callable
 
 from app.database.models.calculation import CalculationRun, PoleKind
-from app.database.models.calculation_object import OpeningPartType
+from app.database.models.calculation_object import CalculationBasePlateType, OpeningPartType
 from app.modules.calculation import builder
 from app.modules.calculation.display import check_status
 from app.modules.calculation.schemas import (
@@ -29,9 +29,15 @@ from app.modules.calculation.schemas import (
     ReportOverheadWire,
     ReportOverheadWireResult,
     OpeningDisplayGoverning,
+    BaseplateDisplayGoverning,
+    ReportBaseplateSummary,
     ReportBoxOpeningPart,
     ReportOpeningSummary,
+    ReportRoundBaseplate,
     ReportRTypeOpeningPart,
+    ReportSmartOpeningPart,
+    ReportSquare4RibBaseplate,
+    ReportSquare8RibBaseplate,
     NewJilArm,
     NewJilCheck,
     NewJilConditions,
@@ -263,9 +269,18 @@ _OPENING_TYPES = {name: kind for kind, name in builder.ENGINE_OPENING_TYPES.item
 _MOMENT_SOURCES = {name: source for source, name in builder.ENGINE_MOMENT_SOURCES.items()}
 
 
-def _opening_part(row: dict) -> ReportBoxOpeningPart | ReportRTypeOpeningPart:
+# Model laporan per tipe opening. Tipe baru tanpa model di sini gagal terang (KeyError),
+# tidak dibaca dengan model tipe lain.
+_OPENING_REPORT_MODELS = {
+    OpeningPartType.box: ReportBoxOpeningPart,
+    OpeningPartType.r_type: ReportRTypeOpeningPart,
+    OpeningPartType.smart: ReportSmartOpeningPart,
+}
+
+
+def _opening_part(row: dict) -> ReportBoxOpeningPart | ReportRTypeOpeningPart | ReportSmartOpeningPart:
     opening_type = _OPENING_TYPES[row["opening_type"]]
-    model = ReportBoxOpeningPart if opening_type == OpeningPartType.box else ReportRTypeOpeningPart
+    model = _OPENING_REPORT_MODELS[opening_type]
     return model.model_validate({
         **row,
         "opening_type": opening_type.value,
@@ -288,7 +303,46 @@ def _opening_parts(opening_run: CalculationRun | None):
     return [_opening_part(row) for row in data["opening_parts"]], summary
 
 
-def _old_lighting_pole_report(run: CalculationRun, opening_run: CalculationRun | None = None) -> CalculationReport:
+# Kebalikan builder: tipe baseplate kembali ke enum gateway, lalu model laporan per bentuk.
+_BASEPLATE_TYPES = {name: kind for kind, name in builder.ENGINE_BASEPLATE_TYPES.items()}
+_BASEPLATE_REPORT_MODELS = {
+    CalculationBasePlateType.square_4_rib_4_bolt: ReportSquare4RibBaseplate,
+    CalculationBasePlateType.square_8_rib_4_bolt: ReportSquare8RibBaseplate,
+    CalculationBasePlateType.square_8_rib_8_bolt: ReportSquare8RibBaseplate,
+    CalculationBasePlateType.round_4_rib_4_bolt: ReportRoundBaseplate,
+}
+
+
+def _baseplate(row: dict):
+    baseplate_type = _BASEPLATE_TYPES[row["baseplate_type"]]
+    return _BASEPLATE_REPORT_MODELS[baseplate_type].model_validate({
+        **row,
+        "baseplate_type": baseplate_type.value,
+        "checks": [
+            {**check, "calculated_stress_n_mm2": check["stress_n_mm2"], "status": check_status(check["status"])}
+            for check in row["checks"]
+        ],
+        "status": check_status(row["status"]),
+    })
+
+
+def _baseplates(baseplate_run: CalculationRun | None):
+    """Baseplate dari run baseplate milik run laporan. Tanpa run baseplate: kosong dan None."""
+    if baseplate_run is None:
+        return [], None
+    data = baseplate_run.result_snapshot["data"]
+    summary = ReportBaseplateSummary(
+        status=check_status(data["summary"]["status"]),
+        governing=BaseplateDisplayGoverning.model_validate(data["summary"]["governing"]),
+    )
+    return [_baseplate(row) for row in data["baseplates"]], summary
+
+
+def _old_lighting_pole_report(
+    run: CalculationRun,
+    opening_run: CalculationRun | None = None,
+    baseplate_run: CalculationRun | None = None,
+) -> CalculationReport:
     data = run.result_snapshot["data"]
     context = run.input_snapshot["context"]
     conditions = data["conditions"]
@@ -298,6 +352,7 @@ def _old_lighting_pole_report(run: CalculationRun, opening_run: CalculationRun |
     sections = [_old_lighting_pole_section(p) for p in positions]
     base = sections[-1]
     opening_parts, opening_summary = _opening_parts(opening_run)
+    baseplates, baseplate_summary = _baseplates(baseplate_run)
     return CalculationReport(
         run_id=run.id,
         template=OLD_LIGHTING_POLE_TEMPLATE,
@@ -324,6 +379,8 @@ def _old_lighting_pole_report(run: CalculationRun, opening_run: CalculationRun |
         overall=ReportOverallCheck.model_validate({**data["summary"]["governing"], "status": run.status}),
         opening_parts=opening_parts,
         opening_summary=opening_summary,
+        baseplates=baseplates,
+        baseplate_summary=baseplate_summary,
     )
 
 
@@ -400,7 +457,11 @@ def _new_jil_arm(arm: dict) -> NewJilArm:
     })
 
 
-def _new_jil_report(run: CalculationRun, opening_run: CalculationRun | None = None) -> NewJilReport:
+def _new_jil_report(
+    run: CalculationRun,
+    opening_run: CalculationRun | None = None,
+    baseplate_run: CalculationRun | None = None,
+) -> NewJilReport:
     # Design standard 7 belum punya perhitungan opening, jadi opening_run selalu None.
     data = run.result_snapshot["data"]
     context = run.input_snapshot["context"]
@@ -438,17 +499,22 @@ def _new_jil_report(run: CalculationRun, opening_run: CalculationRun | None = No
 Report = CalculationReport | NewJilReport
 
 # Kunci = design_standards.code yang tercatat di input_snapshot run.
-REPORT_TEMPLATES: dict[int, Callable[[CalculationRun, CalculationRun | None], Report]] = {
+REPORT_TEMPLATES: dict[int, Callable[[CalculationRun, CalculationRun | None, CalculationRun | None], Report]] = {
     3: _old_lighting_pole_report,
     7: _new_jil_report,
 }
 
 
-def format_report(run: CalculationRun, opening_run: CalculationRun | None = None) -> Report:
+def format_report(
+    run: CalculationRun,
+    opening_run: CalculationRun | None = None,
+    baseplate_run: CalculationRun | None = None,
+) -> Report:
     """Hanya untuk run ok atau ng. Run failed tidak punya result_snapshot.
-    opening_run: run opening milik run ini, bila ada dan tidak failed."""
+    opening_run, baseplate_run: run opening dan run baseplate milik run ini, bila ada dan
+    tidak failed."""
     code = run.input_snapshot["context"]["design_standard_code"]
     template = REPORT_TEMPLATES.get(code)
     if template is None:
         raise ReportTemplateUnavailable(code)
-    return template(run, opening_run)
+    return template(run, opening_run, baseplate_run)

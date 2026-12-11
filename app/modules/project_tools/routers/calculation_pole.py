@@ -1,8 +1,9 @@
 """Project Tools calculation pole: Hitung dan preview laporan tanpa request dan tanpa
 menyimpan apa pun, lalu Simpan satu alur ke request yang sudah ada.
 
-"pole" = perhitungan primary (tiang). Opening ikut dihitung di path yang sama bila isian
-memuatnya, atas payload tiang yang sama.
+"pole" = perhitungan primary (tiang). Opening dan baseplate ikut dihitung di path yang sama
+bila isian memuatnya, atas payload tiang yang sama. Design standard 3 dihitung lewat
+POST /api/structure/calculate (tiang, opening, baseplate satu panggilan, all or nothing).
 """
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -17,8 +18,11 @@ from app.modules.calculation import builder, report
 from app.modules.calculation.repository import CalculationCaseRepository
 from app.database.models.master import PoleStandardType
 from app.modules.calculation.routers.runs import (
+    EngineRun,
+    StructureCalculation,
     calculate_on_engine,
-    calculate_openings_on_engine,
+    calculate_structure_on_engine,
+    ensure_baseplates_calculable,
     ensure_calculable,
     ensure_openings_calculable,
 )
@@ -29,6 +33,7 @@ from app.modules.intake.schemas import CalculationConditionsCreate
 from app.modules.project_tools import permissions
 from app.modules.project_tools.repository import ProjectToolRepository, catalog_shape, comparable_shape
 from app.modules.project_tools.schemas import PoleToolInput, PoleToolSave, PoleToolSaveResult, PoleToolSession
+from app.services.calculation import get_engine_version
 from app.utils.response import success_response
 
 routerPoleTool = APIRouter(prefix="/api/project-tools/calculation/pole", tags=["Project Tools"])
@@ -101,6 +106,7 @@ async def _prepare(db: AsyncSession, payload: PoleToolSession):
     # Tanpa height: kelengkapan geometri katalog tidak relevan, geometri dari body.
     ensure_calculable(payload.conditions, design_standard)
     ensure_openings_calculable(payload.input.opening_parts, design_standard, payload.input.step_poles)
+    ensure_baseplates_calculable(payload.input.baseplates, design_standard)
     engine_request = builder.build_pole_request(
         design_standard_code=design_standard.code,
         conditions=payload.conditions,
@@ -115,13 +121,34 @@ async def _prepare(db: AsyncSession, payload: PoleToolSession):
     return height, ground_position, design_standard, engine_request
 
 
-def _input_snapshot(payload: PoleToolSession, engine_request: dict, design_standard, height, ground_position) -> dict:
+async def _calculate(payload: PoleToolSession, design_standard, engine_request: dict, ref: str) -> StructureCalculation:
+    """Design standard 3: satu panggilan structure. Lainnya: POST /api/pole/calculate saja;
+    opening dan baseplate untuk design standard itu sudah ditolak _prepare."""
+    if design_standard.code in builder.STRUCTURE_DESIGN_STANDARDS:
+        structure_request = builder.build_structure_request(
+            engine_request, payload.input.opening_parts, payload.input.baseplates,
+        )
+        return await calculate_structure_on_engine(structure_request, ref)
+    run_status, utilization_ratio, result_body, result_display = await calculate_on_engine(engine_request, ref)
+    return StructureCalculation(
+        result=CalculateResult(status=run_status, display=result_display),
+        pole=EngineRun(run_status, utilization_ratio, result_body),
+        opening=None,
+        baseplate=None,
+    )
+
+
+def _input_snapshot(
+    payload: PoleToolSession, engine_request: dict, design_standard, height, ground_position,
+    engine_version: str | None = None,
+) -> dict:
     """Bentuk input_snapshot run, sama dengan Simpan case."""
     return {
         "engine_request": engine_request,
         "context": builder.build_context(
             conditions=payload.conditions, design_standard=design_standard, height=height,
             ground_position=ground_position, embedment_length_mm=payload.input.embedment_length_mm,
+            engine_version=engine_version,
         ),
     }
 
@@ -145,18 +172,9 @@ async def calculate_pole(
     db: AsyncSession = Depends(get_db),
     actor: CurrentUser = Depends(_TOOL_ROLE),
 ):
-    _, _, _, engine_request = await _prepare(db, payload)
-    ref = f"pole tool by {actor.id}"
-    run_status, _, _, result_display = await calculate_on_engine(engine_request, ref)
-    opening_display = None
-    if payload.input.opening_parts:
-        _, _, _, opening_display = await calculate_openings_on_engine(
-            builder.build_opening_request(engine_request, payload.input.opening_parts), ref,
-        )
-    return success_response(
-        data=CalculateResult(status=run_status, display=result_display, opening=opening_display),
-        message="Calculation completed",
-    )
+    _, _, design_standard, engine_request = await _prepare(db, payload)
+    calculation = await _calculate(payload, design_standard, engine_request, f"pole tool by {actor.id}")
+    return success_response(data=calculation.result, message="Calculation completed")
 
 
 
@@ -168,22 +186,19 @@ async def preview_pole_report(
     actor: CurrentUser = Depends(_TOOL_ROLE),
 ):
     height, ground_position, design_standard, engine_request = await _prepare(db, payload)
-    ref = f"pole tool by {actor.id}"
-    run_status, _, result_body, _ = await calculate_on_engine(engine_request, ref)
+    calculation = await _calculate(payload, design_standard, engine_request, f"pole tool by {actor.id}")
     # Run sementara, tidak pernah ditambahkan ke sesi: formatter laporan membaca bentuk run.
     preview_run = CalculationRun(
-        status=run_status,
+        status=calculation.pole.status,
         input_snapshot=_input_snapshot(payload, engine_request, design_standard, height, ground_position),
-        result_snapshot=result_body,
+        result_snapshot=calculation.pole.result_body,
     )
-    preview_opening_run = None
-    if payload.input.opening_parts:
-        opening_status, _, opening_body, _ = await calculate_openings_on_engine(
-            builder.build_opening_request(engine_request, payload.input.opening_parts), ref,
-        )
-        preview_opening_run = CalculationRun(status=opening_status, result_snapshot=opening_body)
+
+    def secondary(part: EngineRun | None):
+        return None if part is None else CalculationRun(status=part.status, result_snapshot=part.result_body)
+
     try:
-        data = report.format_report(preview_run, preview_opening_run)
+        data = report.format_report(preview_run, secondary(calculation.opening), secondary(calculation.baseplate))
     except report.ReportTemplateUnavailable:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -230,13 +245,10 @@ async def save_pole(
             },
         )
 
-    # Hitung, tanpa kunci. Gagal = tidak ada yang tersimpan (422 / 503), termasuk opening.
-    ref = f"pole tool save by {actor.id}"
-    run_status, utilization_ratio, result_body, _ = await calculate_on_engine(engine_request, ref)
-    opening_request = None
-    if payload.input.opening_parts:
-        opening_request = builder.build_opening_request(engine_request, payload.input.opening_parts)
-        opening_status, opening_ratio, opening_body, _ = await calculate_openings_on_engine(opening_request, ref)
+    # Hitung, tanpa kunci. Gagal = tidak ada yang tersimpan (422 / 503), termasuk opening dan
+    # baseplate. Versi engine dibaca sebelum menghitung; tidak terbaca = None, Simpan jalan terus.
+    engine_version = await get_engine_version()
+    calculation = await _calculate(payload, design_standard, engine_request, f"pole tool save by {actor.id}")
 
     # Tulis dalam SATU transaksi. Repository dipanggil commit=False; create_run
     # di akhir yang commit. Penolakan di bagian ini membuang semua tulisan (sesi ditutup
@@ -271,7 +283,9 @@ async def save_pole(
         data={"title": title, "case_label": payload.case.case_label, "pole_kind": PoleKind.standard},
         commit=False,
     )
-    await CalculationCaseRepository.save_input(db, case, height, payload.input, ground_position, commit=False)
+    await CalculationCaseRepository.save_input(
+        db, case, height, payload.input, ground_position, baseplates=payload.input.baseplates, commit=False,
+    )
 
     # Katalog harus sama dengan yang dipakai menghitung di atas (run = yang dilihat user).
     if await ProjectToolRepository.fresh_catalog_shape(db, height.id) != expected_catalog:
@@ -284,22 +298,40 @@ async def save_pole(
         )
 
     request_id, case_id = req.id, case.id
-    input_snapshot = _input_snapshot(payload, engine_request, design_standard, height, ground_position)
+    input_snapshot = _input_snapshot(
+        payload, engine_request, design_standard, height, ground_position, engine_version,
+    )
+    # Run sekunder: engine_request = potongan body structure untuk bagian itu, sama dengan body
+    # endpoint terpisahnya, sehingga bentuk run sama dengan run dari Simpan case.
+    secondaries = []
+    if calculation.opening is not None:
+        secondaries.append((
+            CalculationRunType.opening, calculation.opening,
+            builder.build_opening_request(engine_request, payload.input.opening_parts),
+        ))
+    if calculation.baseplate is not None:
+        secondaries.append((
+            CalculationRunType.baseplate, calculation.baseplate,
+            builder.build_baseplate_request(engine_request, payload.input.baseplates),
+        ))
+
     # Run terakhir yang ditulis menutup seluruh transaksi Simpan (commit).
     run = await CalculationCaseRepository.create_run(
-        db, case_id=case_id, run_by_user_id=actor.id, status=run_status,
-        utilization_ratio=utilization_ratio, input_snapshot=input_snapshot,
-        result_snapshot=result_body, error_snapshot=None, commit=opening_request is None,
+        db, case_id=case_id, run_by_user_id=actor.id, status=calculation.pole.status,
+        utilization_ratio=calculation.pole.utilization_ratio, input_snapshot=input_snapshot,
+        result_snapshot=calculation.pole.result_body, error_snapshot=None, commit=not secondaries,
     )
-    opening_run = None
-    if opening_request is not None:
-        opening_run = await CalculationCaseRepository.create_run(
-            db, case_id=case_id, run_by_user_id=actor.id, status=opening_status,
-            utilization_ratio=opening_ratio,
-            input_snapshot={"engine_request": opening_request, "context": input_snapshot["context"]},
-            result_snapshot=opening_body, error_snapshot=None,
-            run_type=CalculationRunType.opening, parent_run_id=run.id,
+    secondary_runs = {}
+    for index, (run_type, part, part_request) in enumerate(secondaries):
+        secondary_runs[run_type] = await CalculationCaseRepository.create_run(
+            db, case_id=case_id, run_by_user_id=actor.id, status=part.status,
+            utilization_ratio=part.utilization_ratio,
+            input_snapshot={"engine_request": part_request, "context": input_snapshot["context"]},
+            result_snapshot=part.result_body, error_snapshot=None,
+            run_type=run_type, parent_run_id=run.id, commit=index == len(secondaries) - 1,
         )
+    opening_run = secondary_runs.get(CalculationRunType.opening)
+    baseplate_run = secondary_runs.get(CalculationRunType.baseplate)
 
     saved = await RequestRepository.get_by_id(db, request_id)
     return success_response(
@@ -313,6 +345,8 @@ async def save_pole(
             run_status=run.status,
             opening_run_id=opening_run.id if opening_run is not None else None,
             opening_run_status=opening_run.status if opening_run is not None else None,
+            baseplate_run_id=baseplate_run.id if baseplate_run is not None else None,
+            baseplate_run_status=baseplate_run.status if baseplate_run is not None else None,
         ),
         status_code=status.HTTP_201_CREATED,
         message="Project tool saved to request",
