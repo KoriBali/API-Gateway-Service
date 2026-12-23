@@ -71,10 +71,11 @@ class StatusCalculationRun(str, enum.Enum):
 
 
 class CalculationRunType(str, enum.Enum):
-    """pole = perhitungan tiang. opening dan baseplate = perhitungan atas run pole induknya."""
+    """pole = perhitungan tiang. opening, baseplate, dan foundation_caisson = perhitungan atas run pole induknya."""
     pole = "pole"
     opening = "opening"
     baseplate = "baseplate"
+    foundation_caisson = "foundation_caisson"
 
 
 
@@ -263,7 +264,8 @@ class CalculationCase(Base):
     calculation_foundations: Mapped[list["CalculationFoundation"]] = relationship(
         back_populates="calculation_case",
         cascade="all, delete-orphan",
-        passive_deletes=True
+        passive_deletes=True,
+        order_by="CalculationFoundation.name",
     )
 
     # Header laporan: satu per case (uq_reports_calculation_case_id).

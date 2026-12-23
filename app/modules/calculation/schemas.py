@@ -14,6 +14,7 @@ from app.database.models.calculation import (
 )
 from app.database.models.calculation_object import (
     CalculationBasePlateType,
+    CalculationCaissonType,
     OpeningMomentSource,
     OpeningPartType,
 )
@@ -281,11 +282,25 @@ class BaseplateInput(CamelBaseModel):
         return self
 
 
+class FoundationCaissonInput(CamelBaseModel):
+    """Satu pondasi caisson. Beban diambil Calculation Service dari perhitungan tiang."""
+    name: ObjectName
+    caisson_type: CalculationCaissonType
+    width_a_mm: float = Field(gt=0)
+    width_b_mm: float = Field(gt=0)
+    depth_mm: float = Field(gt=0)
+    # Nilai tanah wajib dan selalu dikirim, supaya nilai bawaan Calculation Service tidak pernah dipakai.
+    soil_n_value: float = Field(gt=0)
+    soil_unit_weight_kn_m3: float = Field(gt=0)
+    foundation_unit_weight_kn_m3: float = Field(gt=0)
+    ground_reaction_coefficient_factor: float = Field(gt=0)
+
+
 class CalculationInput(CamelBaseModel):
     """Isian satu halaman perhitungan tiang standard: pilihan tinggi dan beban tiang.
     Selain tiang, semuanya boleh kosong. Step pole tidak diterima: dari katalog pilihan tinggi.
-    Opening Smart dan baseplate hanya bisa dihitung di Project Tools (PoleToolInput)."""
-    # True di Project Tools: opening Smart dan baseplates diterima.
+    Opening Smart, baseplate, dan foundation caisson hanya bisa dihitung di Project Tools (PoleToolInput)."""
+    # True di Project Tools: opening Smart, baseplates, dan foundationCaissons diterima.
     accepts_project_tool_components: ClassVar[bool] = False
     pole_standard_height_id: str
     direct_objects: list[DirectObjectInput]
@@ -302,15 +317,14 @@ class CalculationInput(CamelBaseModel):
 
     @model_validator(mode="before")
     @classmethod
-    def _reject_baseplates(cls, data):
+    def _reject_project_tool_components(cls, data):
         # Field tak dikenal biasanya diabaikan; yang ini ditolak supaya pengirim tahu
-        # baseplate tidak ikut dihitung dan tidak tersimpan.
-        if (
-            not cls.accepts_project_tool_components
-            and isinstance(data, dict)
-            and data.get("baseplates")
-        ):
-            raise ValueError("baseplates can only be calculated in Project Tools yet")
+        # baseplate dan foundation caisson tidak ikut dihitung dan tidak tersimpan.
+        if not cls.accepts_project_tool_components and isinstance(data, dict):
+            if data.get("baseplates"):
+                raise ValueError("baseplates can only be calculated in Project Tools yet")
+            if data.get("foundationCaissons") or data.get("foundation_caissons"):
+                raise ValueError("foundationCaissons can only be calculated in Project Tools yet")
         return data
 
     @model_validator(mode="after")
@@ -438,6 +452,19 @@ class BaseplateRead(CamelBaseModel):
     rib_angle_deg: float | None = None
 
 
+class FoundationCaissonRead(CamelBaseModel):
+    id: str
+    name: str
+    caisson_type: CalculationCaissonType
+    width_a_mm: float
+    width_b_mm: float
+    depth_mm: float
+    soil_n_value: float
+    soil_unit_weight_kn_m3: float
+    foundation_unit_weight_kn_m3: float
+    ground_reaction_coefficient_factor: float
+
+
 class CalculationCaseDetail(CalculationCaseRead):
     """GET satu case dan hasil Simpan: case beserta isi perhitungannya."""
     evaluated_positions_m: list[float] | None = None
@@ -449,6 +476,10 @@ class CalculationCaseDetail(CalculationCaseRead):
     opening_parts: list[OpeningPartRead] = Field(default=[], validation_alias="calculation_openings")
     # Diisi Simpan Project Tools. Dibaca dari relasi calculation_base_plates, urut nama.
     baseplates: list[BaseplateRead] = Field(default=[], validation_alias="calculation_base_plates")
+    # Diisi Simpan Project Tools. Dibaca dari relasi calculation_foundations, urut nama.
+    foundation_caissons: list[FoundationCaissonRead] = Field(
+        default=[], validation_alias="calculation_foundations"
+    )
     # Keterangan, bukan palang. None = bukan tiang standard atau belum pilih tinggi.
     geometry_differs_from_catalog: bool | None = None
 
@@ -541,9 +572,32 @@ class BaseplateDisplay(CamelBaseModel):
     items: list[BaseplateDisplayItem]
 
 
+class FoundationCaissonDisplayItem(CamelBaseModel):
+    """Hasil satu foundation caisson, apa adanya dari Calculation Service."""
+    name: str
+    caisson_type: CalculationCaissonType
+    calculation_method: Literal["triangular", "trapezoidal"]
+    utilization_ratio: float
+    # Teks Calculation Service: "OK" / "NG".
+    status: str
+
+
+class FoundationCaissonDisplayGoverning(CamelBaseModel):
+    name: str
+    utilization_ratio: float
+
+
+class FoundationCaissonDisplay(CamelBaseModel):
+    """Hasil perhitungan foundation caisson. Terpisah dari status tiang."""
+    status: CheckStatus
+    governing: FoundationCaissonDisplayGoverning
+    items: list[FoundationCaissonDisplayItem]
+
+
 class OverallGoverning(CamelBaseModel):
     """Pengecekan penentu dari semua komponen. Field yang tidak dimiliki komponennya None:
-    opening tanpa check, opening dan baseplate tanpa posisi cek dan wind case."""
+    opening dan foundation caisson tanpa check; opening, baseplate, dan foundation caisson
+    tanpa posisi cek dan wind case."""
     component: str
     name: str
     evaluated_position_m: float | None = None
@@ -553,7 +607,7 @@ class OverallGoverning(CamelBaseModel):
 
 
 class OverallDisplay(CamelBaseModel):
-    """Status gabungan tiang, opening, dan baseplate: NG bila salah satu NG."""
+    """Status gabungan tiang, opening, baseplate, dan foundation caisson: NG bila salah satu NG."""
     status: CheckStatus
     governing: OverallGoverning
 
@@ -1036,6 +1090,81 @@ class ReportBaseplateSummary(CamelBaseModel):
     governing: BaseplateDisplayGoverning
 
 
+class ReportFoundationCaissonWindCase(CamelBaseModel):
+    """Arah angin asal beban foundation caisson."""
+    code: str
+    angle_deg: float
+
+
+class ReportFoundationCaissonSoilCoefficients(CamelBaseModel):
+    internal_friction_angle_deg: float
+    internal_friction_angle_rad: float
+    wall_friction_angle_rad: float
+    passive_pressure_angle_rad: float
+    passive_earth_pressure_coefficient: float
+    deformation_modulus_n_cm2: float
+    horizontal_reference_width_cm: float
+    vertical_reference_width_cm: float
+    horizontal_base_coefficient_n_cm3: float
+    vertical_base_coefficient_n_cm3: float
+    horizontal_ground_reaction_coefficient_n_cm3: float
+    vertical_ground_reaction_coefficient_n_cm3: float
+
+
+class ReportFoundationCaissonBetaSolver(CamelBaseModel):
+    beta_rad: float | None = None
+    beta_deg: float | None = None
+    residual: float | None = None
+    relative_error: float | None = None
+    iteration_count: int
+    converged: bool
+
+
+class ReportFoundationCaissonCalculationValues(CamelBaseModel):
+    half_width_ratio_n: float
+    foundation_weight_left_value_kn: float | None = None
+    beta_v1: float | None = None
+    beta_v2: float | None = None
+    beta_equation_right_value_kn: float | None = None
+    trapezoidal_shape_factor: float | None = None
+    k1: float
+    k2: float
+    k3: float
+    rotation_angle_rad: float
+
+
+class ReportFoundationCaisson(CamelBaseModel):
+    """Hasil satu foundation caisson, apa adanya dari Calculation Service."""
+    name: str
+    caisson_type: CalculationCaissonType
+    width_a_mm: float
+    width_b_mm: float
+    depth_mm: float
+    soil_n_value: float
+    soil_unit_weight_kn_m3: float
+    foundation_unit_weight_kn_m3: float
+    ground_reaction_coefficient_factor: float
+    evaluation_height_m: float
+    wind_case: ReportFoundationCaissonWindCase
+    horizontal_load_n: float
+    combined_moment_nm: float
+    calculation_method: Literal["triangular", "trapezoidal"]
+    soil_coefficients: ReportFoundationCaissonSoilCoefficients
+    beta_solver: ReportFoundationCaissonBetaSolver
+    calculation_values: ReportFoundationCaissonCalculationValues
+    stability_demand: float
+    stability_capacity: float
+    utilization_ratio: float
+    limit_ratio: float
+    status: CheckStatus
+
+
+class ReportFoundationCaissonSummary(CamelBaseModel):
+    """Status gabungan foundation caisson (NG bila ada satu caisson NG). Tidak ikut status run tiang."""
+    status: CheckStatus
+    governing: FoundationCaissonDisplayGoverning
+
+
 # ===== Header laporan =====
 ReportText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255)]
 OptionalReportText = Annotated[str, StringConstraints(strip_whitespace=True, max_length=255)]
@@ -1113,6 +1242,9 @@ class CalculationReport(CamelBaseModel):
     # Kosong bila case tanpa baseplate, dan untuk run sebelum baseplate bisa dihitung.
     baseplates: list[ReportBaseplate] = []
     baseplate_summary: ReportBaseplateSummary | None = None
+    # Kosong bila case tanpa foundation caisson, dan untuk run sebelum caisson bisa dihitung.
+    foundation_caissons: list[ReportFoundationCaisson] = []
+    foundation_caisson_summary: ReportFoundationCaissonSummary | None = None
 
 
 # ===== Laporan New JIL =====
@@ -1407,6 +1539,17 @@ class BaseplateRunRead(CamelBaseModel):
     error_snapshot: dict[str, Any] | None = None
 
 
+class FoundationCaissonRunRead(CamelBaseModel):
+    """Run foundation caisson: perhitungan caisson atas run tiang induknya."""
+    id: str
+    status: StatusCalculationRun
+    utilization_ratio: float | None = None
+    # None untuk run failed.
+    display: FoundationCaissonDisplay | None = None
+    # Jawaban penolakan Calculation Service. Hanya terisi untuk run failed.
+    error_snapshot: dict[str, Any] | None = None
+
+
 class CalculationRunRead(CamelBaseModel):
     """GET .../runs: run terbaru case. Snapshot mentah tetap di database dan dibaca laporan."""
     id: str
@@ -1425,6 +1568,8 @@ class CalculationRunRead(CamelBaseModel):
     opening_run: OpeningRunRead | None = None
     # Run baseplate yang dihitung atas run ini. None bila case tanpa baseplate.
     baseplate_run: BaseplateRunRead | None = None
+    # Run foundation caisson yang dihitung atas run ini. None bila case tanpa caisson.
+    foundation_caisson_run: FoundationCaissonRunRead | None = None
 
 
 
@@ -1472,6 +1617,8 @@ class CalculateResult(CamelBaseModel):
     opening: OpeningDisplay | None = None
     # Hasil baseplate. None bila isian tanpa baseplate.
     baseplate: BaseplateDisplay | None = None
+    # Hasil foundation caisson. None bila isian tanpa foundation caisson.
+    foundation_caisson: FoundationCaissonDisplay | None = None
     # Status gabungan semua komponen. Hanya Project Tools design standard 3; selain itu None.
     # status dan display tetap milik tiang.
     overall: OverallDisplay | None = None

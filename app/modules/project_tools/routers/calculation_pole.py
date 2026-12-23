@@ -1,9 +1,10 @@
 """Project Tools calculation pole: Hitung dan preview laporan tanpa request dan tanpa
 menyimpan apa pun, lalu Simpan satu alur ke request yang sudah ada.
 
-"pole" = perhitungan primary (tiang). Opening dan baseplate ikut dihitung di path yang sama
-bila isian memuatnya, atas payload tiang yang sama. Design standard 3 dihitung lewat
-POST /api/structure/calculate (tiang, opening, baseplate satu panggilan, all or nothing).
+"pole" = perhitungan primary (tiang). Opening, baseplate, dan foundation caisson ikut dihitung
+di path yang sama bila isian memuatnya, atas payload tiang yang sama. Design standard 3 dihitung
+lewat POST /api/structure/calculate (tiang, opening, baseplate, foundation caisson satu
+panggilan, all or nothing).
 """
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -24,6 +25,7 @@ from app.modules.calculation.routers.runs import (
     calculate_structure_on_engine,
     ensure_baseplates_calculable,
     ensure_calculable,
+    ensure_foundation_caissons_calculable,
     ensure_openings_calculable,
 )
 from app.modules.calculation.schemas import CalculateResult
@@ -107,6 +109,7 @@ async def _prepare(db: AsyncSession, payload: PoleToolSession):
     ensure_calculable(payload.conditions, design_standard)
     ensure_openings_calculable(payload.input.opening_parts, design_standard, payload.input.step_poles)
     ensure_baseplates_calculable(payload.input.baseplates, design_standard)
+    ensure_foundation_caissons_calculable(payload.input.foundation_caissons, design_standard)
     engine_request = builder.build_pole_request(
         design_standard_code=design_standard.code,
         conditions=payload.conditions,
@@ -123,10 +126,13 @@ async def _prepare(db: AsyncSession, payload: PoleToolSession):
 
 async def _calculate(payload: PoleToolSession, design_standard, engine_request: dict, ref: str) -> StructureCalculation:
     """Design standard 3: satu panggilan structure. Lainnya: POST /api/pole/calculate saja;
-    opening dan baseplate untuk design standard itu sudah ditolak _prepare."""
+    opening, baseplate, dan foundation caisson untuk design standard itu sudah ditolak _prepare."""
     if design_standard.code in builder.STRUCTURE_DESIGN_STANDARDS:
         structure_request = builder.build_structure_request(
-            engine_request, payload.input.opening_parts, payload.input.baseplates,
+            engine_request,
+            payload.input.opening_parts,
+            payload.input.baseplates,
+            payload.input.foundation_caissons,
         )
         return await calculate_structure_on_engine(structure_request, ref)
     run_status, utilization_ratio, result_body, result_display = await calculate_on_engine(engine_request, ref)
@@ -135,6 +141,7 @@ async def _calculate(payload: PoleToolSession, design_standard, engine_request: 
         pole=EngineRun(run_status, utilization_ratio, result_body),
         opening=None,
         baseplate=None,
+        foundation_caisson=None,
     )
 
 
@@ -198,7 +205,12 @@ async def preview_pole_report(
         return None if part is None else CalculationRun(status=part.status, result_snapshot=part.result_body)
 
     try:
-        data = report.format_report(preview_run, secondary(calculation.opening), secondary(calculation.baseplate))
+        data = report.format_report(
+            preview_run,
+            secondary(calculation.opening),
+            secondary(calculation.baseplate),
+            secondary(calculation.foundation_caisson),
+        )
     except report.ReportTemplateUnavailable:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -245,8 +257,8 @@ async def save_pole(
             },
         )
 
-    # Hitung, tanpa kunci. Gagal = tidak ada yang tersimpan (422 / 503), termasuk opening dan
-    # baseplate. Versi engine dibaca sebelum menghitung; tidak terbaca = None, Simpan jalan terus.
+    # Hitung, tanpa kunci. Gagal = tidak ada yang tersimpan (422 / 503), termasuk opening,
+    # baseplate, dan foundation caisson. Versi engine dibaca sebelum menghitung; tidak terbaca = None, Simpan jalan terus.
     engine_version = await get_engine_version()
     calculation = await _calculate(payload, design_standard, engine_request, f"pole tool save by {actor.id}")
 
@@ -284,7 +296,10 @@ async def save_pole(
         commit=False,
     )
     await CalculationCaseRepository.save_input(
-        db, case, height, payload.input, ground_position, baseplates=payload.input.baseplates, commit=False,
+        db, case, height, payload.input, ground_position,
+        baseplates=payload.input.baseplates,
+        foundation_caissons=payload.input.foundation_caissons,
+        commit=False,
     )
 
     # Katalog harus sama dengan yang dipakai menghitung di atas (run = yang dilihat user).
@@ -314,6 +329,11 @@ async def save_pole(
             CalculationRunType.baseplate, calculation.baseplate,
             builder.build_baseplate_request(engine_request, payload.input.baseplates),
         ))
+    if calculation.foundation_caisson is not None:
+        secondaries.append((
+            CalculationRunType.foundation_caisson, calculation.foundation_caisson,
+            builder.build_foundation_caisson_request(engine_request, payload.input.foundation_caissons),
+        ))
 
     # Run terakhir yang ditulis menutup seluruh transaksi Simpan (commit).
     run = await CalculationCaseRepository.create_run(
@@ -332,6 +352,7 @@ async def save_pole(
         )
     opening_run = secondary_runs.get(CalculationRunType.opening)
     baseplate_run = secondary_runs.get(CalculationRunType.baseplate)
+    foundation_caisson_run = secondary_runs.get(CalculationRunType.foundation_caisson)
 
     saved = await RequestRepository.get_by_id(db, request_id)
     return success_response(
@@ -347,6 +368,12 @@ async def save_pole(
             opening_run_status=opening_run.status if opening_run is not None else None,
             baseplate_run_id=baseplate_run.id if baseplate_run is not None else None,
             baseplate_run_status=baseplate_run.status if baseplate_run is not None else None,
+            foundation_caisson_run_id=(
+                foundation_caisson_run.id if foundation_caisson_run is not None else None
+            ),
+            foundation_caisson_run_status=(
+                foundation_caisson_run.status if foundation_caisson_run is not None else None
+            ),
         ),
         status_code=status.HTTP_201_CREATED,
         message="Project tool saved to request",

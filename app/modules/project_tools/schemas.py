@@ -12,7 +12,13 @@ from pydantic import Field, field_validator, model_validator
 from app.database.models.calculation import GroundPosition, StatusCalculationRun
 from app.database.models.intake import RequestStatus
 from app.modules.calculation.builder import BASE_ELEVATION_M
-from app.modules.calculation.schemas import BaseplateInput, CalculationCaseFields, CalculationInput, StepPoleInput
+from app.modules.calculation.schemas import (
+    BaseplateInput,
+    CalculationCaseFields,
+    CalculationInput,
+    FoundationCaissonInput,
+    StepPoleInput,
+)
 from app.utils.base_schema import CamelBaseModel
 
 # Skala kolom angka calculation_conditions: Numeric(10, 5).
@@ -52,7 +58,7 @@ class PoleToolInput(CalculationInput):
     - kosong  = tiang custom, tanpa katalog.
 
     recopyCatalog tidak berlaku: case baru selalu menyalin katalog.
-    Opening Smart dan baseplates hanya diterima di sini."""
+    Opening Smart, baseplates, dan foundationCaissons hanya diterima di sini."""
     accepts_project_tool_components = True
 
     pole_standard_height_id: str | None = Field(default=None, min_length=1)
@@ -62,6 +68,8 @@ class PoleToolInput(CalculationInput):
     recopy_catalog: Literal[False] = False
     # Hanya design standard yang punya perhitungan baseplate (builder.BASEPLATE_DESIGN_STANDARDS).
     baseplates: list[BaseplateInput] = []
+    # Hanya design standard yang punya perhitungan caisson (builder.FOUNDATION_CAISSON_DESIGN_STANDARDS).
+    foundation_caissons: list[FoundationCaissonInput] = []
 
     @model_validator(mode="after")
     def _baseplates(self):
@@ -71,6 +79,13 @@ class PoleToolInput(CalculationInput):
         # embedment = tiang ditanam tanpa baseplate.
         if self.baseplates and self.ground_position == GroundPosition.embedment:
             raise ValueError("baseplates are not allowed when groundPosition is embedment")
+        return self
+
+    @model_validator(mode="after")
+    def _foundation_caissons(self):
+        names = [c.name for c in self.foundation_caissons]
+        if len(names) != len(set(names)):
+            raise ValueError("foundationCaissons names must be unique")
         return self
 
     @model_validator(mode="after")
@@ -135,3 +150,6 @@ class PoleToolSaveResult(CamelBaseModel):
     # Terisi bila isian memuat baseplate.
     baseplate_run_id: str | None = None
     baseplate_run_status: StatusCalculationRun | None = None
+    # Terisi bila isian memuat foundation caisson.
+    foundation_caisson_run_id: str | None = None
+    foundation_caisson_run_status: StatusCalculationRun | None = None

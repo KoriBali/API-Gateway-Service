@@ -323,10 +323,10 @@ class FoundationType(str, enum.Enum):
     square = "square"
     circle = "circle"
 
-# === Mixin for calculation & drawing ===
+# === Mixin for drawing ===
 class FoundationColumnsMixin:
-    """Definisi kolom dipakai bersama oleh CalculationFoundation & DrawingFoundation.
-    Bukan tabel — hanya declarative mixin. Kolom di-copy ke tiap subclass."""
+    """Definisi kolom pondasi, dipakai oleh DrawingFoundation saja.
+    Bukan tabel — hanya declarative mixin. Kolom di-copy ke subclass."""
     type: Mapped[FoundationType] = mapped_column(Enum(FoundationType), nullable=False)
     embedment_depth: Mapped[Decimal] = mapped_column(Numeric(10, 5), nullable=False)
     n_value: Mapped[Decimal] = mapped_column(Numeric(10, 5), nullable=False)
@@ -339,9 +339,21 @@ class FoundationColumnsMixin:
 
 
 
-# === Calculation Foundation ===
-class CalculationFoundation(Base, FoundationColumnsMixin):
+# === Foundation Caisson (perhitungan) ===
+class CalculationCaissonType(str, enum.Enum):
+    """Tipe pondasi caisson yang bisa dihitung Calculation Service."""
+    round = "round"
+    square = "square"
+
+
+class CalculationFoundation(Base):
+    """Pondasi caisson yang dihitung. Nama dan satuan kolom mengikuti kontrak
+    POST /api/foundation-caisson/calculate. Beban tidak disimpan karena
+    Calculation Service mengambilnya dari perhitungan tiang."""
     __tablename__ = "calculation_foundations"
+    __table_args__ = (
+        UniqueConstraint("calculation_case_id", "name", name="uq_calculation_foundations_name"),
+    )
 
     id: Mapped[str] = mapped_column(
         String, primary_key=True, default=lambda: str(uuid.uuid4())
@@ -349,6 +361,18 @@ class CalculationFoundation(Base, FoundationColumnsMixin):
     calculation_case_id: Mapped[str] = mapped_column(
         String, ForeignKey('calculation_cases.id', ondelete="CASCADE", onupdate="CASCADE")
     )
+    name: Mapped[str] = mapped_column(String, nullable=False)
+    caisson_type: Mapped[CalculationCaissonType] = mapped_column(
+        Enum(CalculationCaissonType), nullable=False
+    )
+    width_a_mm: Mapped[Decimal] = mapped_column(Numeric(10, 5), nullable=False)
+    width_b_mm: Mapped[Decimal] = mapped_column(Numeric(10, 5), nullable=False)
+    depth_mm: Mapped[Decimal] = mapped_column(Numeric(10, 5), nullable=False)
+    soil_n_value: Mapped[Decimal] = mapped_column(Numeric(10, 5), nullable=False)
+    soil_unit_weight_kn_m3: Mapped[Decimal] = mapped_column(Numeric(10, 5), nullable=False)
+    foundation_unit_weight_kn_m3: Mapped[Decimal] = mapped_column(Numeric(10, 5), nullable=False)
+    ground_reaction_coefficient_factor: Mapped[Decimal] = mapped_column(Numeric(10, 5), nullable=False)
+
     calculation_case: Mapped["CalculationCase"] = relationship(
         back_populates="calculation_foundations"
     )

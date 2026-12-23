@@ -30,8 +30,11 @@ from app.modules.calculation.schemas import (
     ReportOverheadWireResult,
     OpeningDisplayGoverning,
     BaseplateDisplayGoverning,
+    FoundationCaissonDisplayGoverning,
     ReportBaseplateSummary,
     ReportBoxOpeningPart,
+    ReportFoundationCaisson,
+    ReportFoundationCaissonSummary,
     ReportOpeningSummary,
     ReportRoundBaseplate,
     ReportRTypeOpeningPart,
@@ -338,10 +341,36 @@ def _baseplates(baseplate_run: CalculationRun | None):
     return [_baseplate(row) for row in data["baseplates"]], summary
 
 
+# Kebalikan builder: tipe foundation caisson kembali ke enum gateway.
+_CAISSON_TYPES = {name: kind for kind, name in builder.ENGINE_CAISSON_TYPES.items()}
+
+
+def _foundation_caisson(row: dict) -> ReportFoundationCaisson:
+    return ReportFoundationCaisson.model_validate({
+        **row,
+        "caisson_type": _CAISSON_TYPES[row["caisson_type"]].value,
+        "calculation_method": row["calculation_method"].lower(),
+        "status": check_status(row["status"]),
+    })
+
+
+def _foundation_caissons(foundation_caisson_run: CalculationRun | None):
+    """Foundation caisson dari run foundation caisson milik run laporan. Tanpa run: kosong dan None."""
+    if foundation_caisson_run is None:
+        return [], None
+    data = foundation_caisson_run.result_snapshot["data"]
+    summary = ReportFoundationCaissonSummary(
+        status=check_status(data["summary"]["status"]),
+        governing=FoundationCaissonDisplayGoverning.model_validate(data["summary"]["governing"]),
+    )
+    return [_foundation_caisson(row) for row in data["foundation_caissons"]], summary
+
+
 def _old_lighting_pole_report(
     run: CalculationRun,
     opening_run: CalculationRun | None = None,
     baseplate_run: CalculationRun | None = None,
+    foundation_caisson_run: CalculationRun | None = None,
 ) -> CalculationReport:
     data = run.result_snapshot["data"]
     context = run.input_snapshot["context"]
@@ -353,6 +382,7 @@ def _old_lighting_pole_report(
     base = sections[-1]
     opening_parts, opening_summary = _opening_parts(opening_run)
     baseplates, baseplate_summary = _baseplates(baseplate_run)
+    foundation_caissons, foundation_caisson_summary = _foundation_caissons(foundation_caisson_run)
     return CalculationReport(
         run_id=run.id,
         template=OLD_LIGHTING_POLE_TEMPLATE,
@@ -381,6 +411,8 @@ def _old_lighting_pole_report(
         opening_summary=opening_summary,
         baseplates=baseplates,
         baseplate_summary=baseplate_summary,
+        foundation_caissons=foundation_caissons,
+        foundation_caisson_summary=foundation_caisson_summary,
     )
 
 
@@ -461,6 +493,7 @@ def _new_jil_report(
     run: CalculationRun,
     opening_run: CalculationRun | None = None,
     baseplate_run: CalculationRun | None = None,
+    foundation_caisson_run: CalculationRun | None = None,
 ) -> NewJilReport:
     # Design standard 7 belum punya perhitungan opening, jadi opening_run selalu None.
     data = run.result_snapshot["data"]
@@ -499,7 +532,13 @@ def _new_jil_report(
 Report = CalculationReport | NewJilReport
 
 # Kunci = design_standards.code yang tercatat di input_snapshot run.
-REPORT_TEMPLATES: dict[int, Callable[[CalculationRun, CalculationRun | None, CalculationRun | None], Report]] = {
+REPORT_TEMPLATES: dict[
+    int,
+    Callable[
+        [CalculationRun, CalculationRun | None, CalculationRun | None, CalculationRun | None],
+        Report,
+    ],
+] = {
     3: _old_lighting_pole_report,
     7: _new_jil_report,
 }
@@ -509,12 +548,13 @@ def format_report(
     run: CalculationRun,
     opening_run: CalculationRun | None = None,
     baseplate_run: CalculationRun | None = None,
+    foundation_caisson_run: CalculationRun | None = None,
 ) -> Report:
     """Hanya untuk run ok atau ng. Run failed tidak punya result_snapshot.
-    opening_run, baseplate_run: run opening dan run baseplate milik run ini, bila ada dan
+    opening_run, baseplate_run, foundation_caisson_run: run sekunder milik run ini, bila ada dan
     tidak failed."""
     code = run.input_snapshot["context"]["design_standard_code"]
     template = REPORT_TEMPLATES.get(code)
     if template is None:
         raise ReportTemplateUnavailable(code)
-    return template(run, opening_run, baseplate_run)
+    return template(run, opening_run, baseplate_run, foundation_caisson_run)

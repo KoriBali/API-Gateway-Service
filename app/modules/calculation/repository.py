@@ -20,6 +20,7 @@ from app.database.models.calculation_object import (
     Arm,
     ArmObject,
     CalculationBasePlate,
+    CalculationFoundation,
     CalculationOpening,
     DirectObject,
     OpeningPartType,
@@ -71,8 +72,8 @@ class CalculationCaseRepository:
 
     @staticmethod
     async def get_detail(db: AsyncSession, case_id: str) -> CalculationCase:
-        """Case beserta step pole, objek langsung, kawat, lengan, opening, dan baseplate, untuk
-        CalculationCaseDetail."""
+        """Case beserta step pole, objek langsung, kawat, lengan, opening, baseplate, dan
+        foundation caisson, untuk CalculationCaseDetail."""
         stmt = (
             select(CalculationCase)
             .where(CalculationCase.id == case_id)
@@ -83,6 +84,7 @@ class CalculationCaseRepository:
                 selectinload(CalculationCase.arms).selectinload(Arm.arm_objects),
                 selectinload(CalculationCase.calculation_openings),
                 selectinload(CalculationCase.calculation_base_plates),
+                selectinload(CalculationCase.calculation_foundations),
             )
             .execution_options(populate_existing=True)
         )
@@ -230,13 +232,13 @@ class CalculationCaseRepository:
     @staticmethod
     async def save_input(
         db: AsyncSession, case: CalculationCase, height: PoleStandardHeight, data,
-        ground_position: GroundPosition, *, baseplates=(), commit: bool = True,
+        ground_position: GroundPosition, *, baseplates=(), foundation_caissons=(), commit: bool = True,
     ) -> None:
         """Simpan isian perhitungan tiang standard. Pemanggil sudah mengunci case.
-        data: CalculationInput. Objek langsung, kawat, lengan, opening, dan baseplate ditulis ulang
-        (hapus lalu insert). Objek lengan ikut terhapus lewat ON DELETE CASCADE. Draft dikosongkan:
-        isiannya kini tersimpan.
-        baseplates: BaseplateInput, hanya dari Project Tools (CalculationInput tidak memuatnya)."""
+        data: CalculationInput. Objek langsung, kawat, lengan, opening, baseplate, dan foundation
+        caisson ditulis ulang (hapus lalu insert). Objek lengan ikut terhapus lewat ON DELETE CASCADE.
+        Draft dikosongkan: isiannya kini tersimpan.
+        baseplates, foundation_caissons: hanya dari Project Tools (CalculationInput tidak memuatnya)."""
         previous_height_id = case.pole_standard_height_id
         case.pole_standard_id = height.pole_standard_id
         case.pole_standard_height_id = height.id
@@ -276,6 +278,10 @@ class CalculationCaseRepository:
         await db.execute(delete(CalculationBasePlate).where(CalculationBasePlate.calculation_case_id == case.id))
         for plate in baseplates:
             db.add(CalculationBasePlate(calculation_case_id=case.id, **plate.model_dump()))
+
+        await db.execute(delete(CalculationFoundation).where(CalculationFoundation.calculation_case_id == case.id))
+        for caisson in foundation_caissons:
+            db.add(CalculationFoundation(calculation_case_id=case.id, **caisson.model_dump()))
 
         if commit:
             await db.commit()
@@ -343,6 +349,13 @@ class CalculationCaseRepository:
         return await CalculationCaseRepository._secondary_run_of(db, parent_run_id, CalculationRunType.baseplate)
 
     @staticmethod
+    async def foundation_caisson_run_of(db: AsyncSession, parent_run_id: str) -> CalculationRun | None:
+        """Run foundation caisson yang dihitung atas run tiang ini. Satu run tiang punya paling banyak satu."""
+        return await CalculationCaseRepository._secondary_run_of(
+            db, parent_run_id, CalculationRunType.foundation_caisson
+        )
+
+    @staticmethod
     async def _secondary_run_of(
         db: AsyncSession, parent_run_id: str, run_type: CalculationRunType,
     ) -> CalculationRun | None:
@@ -354,13 +367,15 @@ class CalculationCaseRepository:
 
     @staticmethod
     async def has_project_tool_components(db: AsyncSession, case_id: str) -> bool:
-        """Case punya opening Smart atau baseplate: isian yang hanya bisa ditulis Simpan Project Tools."""
+        """Case punya opening Smart, baseplate, atau foundation caisson: isian yang hanya bisa
+        ditulis Simpan Project Tools."""
         smart = exists().where(
             CalculationOpening.calculation_case_id == case_id,
             CalculationOpening.opening_type == OpeningPartType.smart,
         )
         baseplate = exists().where(CalculationBasePlate.calculation_case_id == case_id)
-        return bool(await db.scalar(select(smart | baseplate)))
+        foundation_caisson = exists().where(CalculationFoundation.calculation_case_id == case_id)
+        return bool(await db.scalar(select(smart | baseplate | foundation_caisson)))
 
     # ===== Draft isian =====
     @staticmethod
