@@ -19,6 +19,7 @@ from app.modules.calculation.schemas import (
     CalculationRunContext,
     CalculationRunRead,
     CalculationSaveResult,
+    FoundationCaissonRunRead,
     OpeningRunRead,
     ReportHeaderRead,
     RunNotCreated,
@@ -148,16 +149,29 @@ def ensure_baseplates_calculable(baseplates, design_standard) -> None:
         )
 
 
+def ensure_foundation_caissons_calculable(foundation_caissons, design_standard) -> None:
+    """Foundation caisson hanya untuk design standard yang punya perhitungannya."""
+    if foundation_caissons and design_standard.code not in builder.FOUNDATION_CAISSON_DESIGN_STANDARDS:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "reason": "foundation_caisson_not_calculable",
+                "message": "Foundation caissons cannot be calculated for this design standard yet",
+            },
+        )
+
+
 async def ensure_case_flow_editable(db: AsyncSession, case) -> None:
-    """Hitung dan Simpan case belum menerima opening Smart dan baseplate. Case yang memuatnya
-    (hasil Simpan Project Tools) hanya bisa dibaca, supaya isian itu tidak hilang tertimpa."""
+    """Hitung dan Simpan case belum menerima opening Smart, baseplate, dan foundation caisson.
+    Case yang memuatnya (hasil Simpan Project Tools) hanya bisa dibaca, supaya isian itu tidak
+    hilang tertimpa."""
     if await CalculationCaseRepository.has_project_tool_components(db, case.id):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail={
                 "reason": "case_has_project_tool_components",
-                "message": "This case has smart openings or baseplates saved from Project Tools; "
-                           "it can only be read here",
+                "message": "This case has smart openings, baseplates, or foundation caissons saved from "
+                           "Project Tools; it can only be read here",
             },
         )
 
@@ -239,13 +253,14 @@ class StructureCalculation:
     pole: EngineRun
     opening: EngineRun | None
     baseplate: EngineRun | None
+    foundation_caisson: EngineRun | None
 
 
 async def calculate_structure_on_engine(structure_request: dict, ref: str) -> StructureCalculation:
-    """Hitung tiang, opening, dan baseplate dalam satu panggilan tanpa menyimpan apa pun.
-    All or nothing: satu bagian ditolak = 422 engine_rejected, dengan path error tiang tanpa
-    awalan pole_request. (sama dengan POST /api/pole/calculate). Engine tidak tersedia atau
-    jawaban tidak dikenali: 503."""
+    """Hitung tiang, opening, baseplate, dan foundation caisson dalam satu panggilan tanpa
+    menyimpan apa pun. All or nothing: satu bagian ditolak = 422 engine_rejected, dengan path
+    error tiang tanpa awalan pole_request. (sama dengan POST /api/pole/calculate). Engine tidak
+    tersedia atau jawaban tidak dikenali: 503."""
     try:
         response = await post_engine(STRUCTURE_CALCULATE_PATH, structure_request)
         if response.status_code == 422:
@@ -256,7 +271,9 @@ async def calculate_structure_on_engine(structure_request: dict, ref: str) -> St
                     "engineResponse": builder.strip_pole_error_prefix(response.body),
                 },
             )
-        pole_body, opening_body, baseplate_body = builder.split_structure_response(response.body)
+        pole_body, opening_body, baseplate_body, caisson_body = builder.split_structure_response(
+            response.body
+        )
         pole = EngineRun(*builder.read_summary(pole_body), pole_body)
         opening = (
             EngineRun(*builder.read_opening_summary(opening_body), opening_body)
@@ -266,11 +283,19 @@ async def calculate_structure_on_engine(structure_request: dict, ref: str) -> St
             EngineRun(*builder.read_baseplate_summary(baseplate_body), baseplate_body)
             if baseplate_body is not None else None
         )
+        foundation_caisson = (
+            EngineRun(*builder.read_foundation_caisson_summary(caisson_body), caisson_body)
+            if caisson_body is not None else None
+        )
         result = CalculateResult(
             status=pole.status,
             display=display.format_display(pole_body),
             opening=display.format_opening_display(opening_body) if opening is not None else None,
             baseplate=display.format_baseplate_display(baseplate_body) if baseplate is not None else None,
+            foundation_caisson=(
+                display.format_foundation_caisson_display(caisson_body)
+                if foundation_caisson is not None else None
+            ),
             overall=display.format_overall_display(response.body),
         )
     except (EngineUnavailable, KeyError, TypeError, ValueError) as e:
@@ -280,7 +305,13 @@ async def calculate_structure_on_engine(structure_request: dict, ref: str) -> St
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail={"reason": reason.value, "message": builder.RUN_SKIP_MESSAGES[reason]},
         )
-    return StructureCalculation(result=result, pole=pole, opening=opening, baseplate=baseplate)
+    return StructureCalculation(
+        result=result,
+        pole=pole,
+        opening=opening,
+        baseplate=baseplate,
+        foundation_caisson=foundation_caisson,
+    )
 
 
 def _opening_run_read(run) -> OpeningRunRead:
@@ -303,7 +334,22 @@ def _baseplate_run_read(run) -> BaseplateRunRead:
     )
 
 
-def _run_read(run, stale_causes: list[str], opening_run=None, baseplate_run=None) -> CalculationRunRead:
+def _foundation_caisson_run_read(run) -> FoundationCaissonRunRead:
+    return FoundationCaissonRunRead(
+        id=run.id,
+        status=run.status,
+        utilization_ratio=run.utilization_ratio,
+        display=(
+            display.format_foundation_caisson_display(run.result_snapshot)
+            if run.result_snapshot is not None else None
+        ),
+        error_snapshot=run.error_snapshot,
+    )
+
+
+def _run_read(
+    run, stale_causes: list[str], opening_run=None, baseplate_run=None, foundation_caisson_run=None,
+) -> CalculationRunRead:
     """Run beserta tampilan hasilnya, disusun saat dibaca. Snapshot mentah tidak dikirim."""
     return CalculationRunRead(
         id=run.id,
@@ -317,6 +363,10 @@ def _run_read(run, stale_causes: list[str], opening_run=None, baseplate_run=None
         stale_causes=stale_causes,
         opening_run=_opening_run_read(opening_run) if opening_run is not None else None,
         baseplate_run=_baseplate_run_read(baseplate_run) if baseplate_run is not None else None,
+        foundation_caisson_run=(
+            _foundation_caisson_run_read(foundation_caisson_run)
+            if foundation_caisson_run is not None else None
+        ),
     )
 
 
@@ -478,8 +528,15 @@ async def get_latest_run(
     conditions = await RequestRepository.get_conditions(db, WorkType.calculation, case.request_id)
     opening_run = await CalculationCaseRepository.opening_run_of(db, run.id)
     baseplate_run = await CalculationCaseRepository.baseplate_run_of(db, run.id)
+    foundation_caisson_run = await CalculationCaseRepository.foundation_caisson_run_of(db, run.id)
     return success_response(
-        data=_run_read(run, builder.run_stale_causes(case, run, conditions), opening_run, baseplate_run),
+        data=_run_read(
+            run,
+            builder.run_stale_causes(case, run, conditions),
+            opening_run,
+            baseplate_run,
+            foundation_caisson_run,
+        ),
         message="Latest calculation run retrieved",
     )
 
@@ -537,8 +594,18 @@ async def get_case_report(
                 "message": "The baseplate calculation of the latest run failed; fix the baseplates and save again",
             },
         )
+    foundation_caisson_run = await CalculationCaseRepository.foundation_caisson_run_of(db, run.id)
+    if foundation_caisson_run is not None and foundation_caisson_run.status == StatusCalculationRun.failed:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "reason": "foundation_caisson_run_failed",
+                "message": "The foundation caisson calculation of the latest run failed; "
+                           "fix the foundation caissons and save again",
+            },
+        )
     try:
-        data = report.format_report(run, opening_run, baseplate_run)
+        data = report.format_report(run, opening_run, baseplate_run, foundation_caisson_run)
     except report.ReportTemplateUnavailable:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,

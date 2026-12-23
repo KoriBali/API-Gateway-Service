@@ -14,6 +14,9 @@ from app.modules.calculation.schemas import (
     CheckStatus,
     DisplayCheck,
     DisplayGoverning,
+    FoundationCaissonDisplay,
+    FoundationCaissonDisplayGoverning,
+    FoundationCaissonDisplayItem,
     OpeningDisplay,
     OpeningDisplayGoverning,
     OpeningDisplayItem,
@@ -109,6 +112,30 @@ def format_baseplate_display(result_body: dict) -> BaseplateDisplay:
                 checks=[BaseplateDisplayCheck.model_validate(c) for c in row["checks"]],
             )
             for row in data["baseplates"]
+        ],
+    )
+
+
+# Kebalikan builder: tipe foundation caisson Calculation Service kembali ke enum gateway.
+_CAISSON_TYPES = {name: kind for kind, name in builder.ENGINE_CAISSON_TYPES.items()}
+
+
+def format_foundation_caisson_display(result_body: dict) -> FoundationCaissonDisplay:
+    """Hasil foundation caisson per caisson, urut sama dengan jawaban. Status disalin apa adanya."""
+    run_status, _ = builder.read_foundation_caisson_summary(result_body)
+    data = result_body["data"]
+    return FoundationCaissonDisplay(
+        status=run_status.value,
+        governing=FoundationCaissonDisplayGoverning.model_validate(data["summary"]["governing"]),
+        items=[
+            FoundationCaissonDisplayItem(
+                name=row["name"],
+                caisson_type=_CAISSON_TYPES[row["caisson_type"]],
+                calculation_method=row["calculation_method"].lower(),
+                utilization_ratio=row["utilization_ratio"],
+                status=row["status"],
+            )
+            for row in data["foundation_caissons"]
         ],
     )
 

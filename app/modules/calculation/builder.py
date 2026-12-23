@@ -10,6 +10,7 @@ from decimal import Decimal
 from app.database.models.calculation import GroundPosition, PoleKind, StatusCalculationRun
 from app.database.models.calculation_object import (
     CalculationBasePlateType,
+    CalculationCaissonType,
     OpeningMomentSource,
     OpeningPartType,
 )
@@ -92,9 +93,18 @@ BASEPLATE_SCHEMA_VERSION = "1.0"
 # design_standards.code yang punya perhitungan baseplate di Calculation Service.
 BASEPLATE_DESIGN_STANDARDS = frozenset({3})
 
+ENGINE_CAISSON_TYPES = {
+    CalculationCaissonType.round: "ROUND",
+    CalculationCaissonType.square: "SQUARE",
+}
+# Versi kontrak POST /api/foundation-caisson/calculate (juga blok foundation_caisson structure).
+FOUNDATION_CAISSON_SCHEMA_VERSION = "1.0"
+# design_standards.code yang punya perhitungan foundation caisson di Calculation Service.
+FOUNDATION_CAISSON_DESIGN_STANDARDS = frozenset({3})
+
 # Versi kontrak POST /api/structure/calculate (pembungkus luar; tiap blok punya versinya sendiri).
 STRUCTURE_SCHEMA_VERSION = "1.0"
-# design_standards.code yang dihitung lewat structure (tiang, opening, baseplate satu panggilan).
+# design_standards.code yang dihitung lewat structure (tiang, opening, baseplate, foundation caisson satu panggilan).
 STRUCTURE_DESIGN_STANDARDS = frozenset({3})
 # Awalan path error bagian tiang di jawaban 422 structure.
 STRUCTURE_POLE_ERROR_PREFIX = "pole_request."
@@ -445,20 +455,67 @@ def read_baseplate_summary(result_body: dict) -> tuple[StatusCalculationRun, flo
     return ENGINE_RUN_STATUSES[summary["status"]], summary["governing"]["utilization_ratio"]
 
 
-# ===== Structure =====
-def build_structure_request(pole_request: dict, opening_parts, baseplates) -> dict:
-    """Body POST /api/structure/calculate. List kosong = bagian itu tidak dihitung."""
+# ===== Foundation Caisson =====
+def build_foundation_caisson_rows(foundation_caissons) -> list[dict]:
+    """Item foundation_caissons, urut nama. Semua nilai tanah selalu dikirim supaya nilai
+    bawaan Calculation Service tidak pernah dipakai."""
+    rows = []
+    for caisson in sorted(foundation_caissons, key=lambda c: c.name):
+        rows.append({
+            "name": caisson.name,
+            "caisson_type": ENGINE_CAISSON_TYPES[caisson.caisson_type],
+            "width_a_mm": _num(caisson.width_a_mm),
+            "width_b_mm": _num(caisson.width_b_mm),
+            "depth_mm": _num(caisson.depth_mm),
+            "soil_n_value": _num(caisson.soil_n_value),
+            "soil_unit_weight_kn_m3": _num(caisson.soil_unit_weight_kn_m3),
+            "foundation_unit_weight_kn_m3": _num(caisson.foundation_unit_weight_kn_m3),
+            "ground_reaction_coefficient_factor": _num(caisson.ground_reaction_coefficient_factor),
+        })
+    return rows
+
+
+def build_foundation_caisson_request(pole_request: dict, foundation_caissons) -> dict:
+    """Body POST /api/foundation-caisson/calculate, dengan pole_request yang sama persis dengan run tiangnya."""
     return {
+        "pole_request": pole_request,
+        "foundation_caissons": build_foundation_caisson_rows(foundation_caissons),
+    }
+
+
+def read_foundation_caisson_summary(result_body: dict) -> tuple[StatusCalculationRun, float]:
+    """Status run foundation caisson dan utilization_ratio penentu, apa adanya dari summary.
+    Versi kontrak lain atau summary yang tidak dikenali: KeyError atau ValueError."""
+    data = result_body["data"]
+    if data["schema_version"] != FOUNDATION_CAISSON_SCHEMA_VERSION:
+        raise ValueError(
+            f"Calculation Service answered foundation caisson schema {data['schema_version']!r}"
+        )
+    summary = data["summary"]
+    return ENGINE_RUN_STATUSES[summary["status"]], summary["governing"]["utilization_ratio"]
+
+
+# ===== Structure =====
+def build_structure_request(
+    pole_request: dict, opening_parts, baseplates, foundation_caissons=(),
+) -> dict:
+    """Body POST /api/structure/calculate. List kosong = bagian itu tidak dihitung.
+    Kunci foundation_caissons hanya dikirim bila tidak kosong."""
+    body = {
         "pole_request": pole_request,
         "opening_parts": build_opening_rows(opening_parts),
         "baseplates": build_baseplate_rows(baseplates),
     }
+    caisson_rows = build_foundation_caisson_rows(foundation_caissons)
+    if caisson_rows:
+        body["foundation_caissons"] = caisson_rows
+    return body
 
 
-def split_structure_response(result_body: dict) -> tuple[dict, dict | None, dict | None]:
-    """Jawaban structure dipecah menjadi jawaban tiang, opening, dan baseplate, masing-masing
-    berbentuk sama dengan jawaban endpoint terpisahnya ({"success", "data"}), supaya pembaca
-    dan formatter yang sama dipakai. Blok kosong (bagian tidak dihitung) = None.
+def split_structure_response(result_body: dict) -> tuple[dict, dict | None, dict | None, dict | None]:
+    """Jawaban structure dipecah menjadi jawaban tiang, opening, baseplate, dan foundation caisson,
+    masing-masing berbentuk sama dengan jawaban endpoint terpisahnya ({"success", "data"}), supaya
+    pembaca dan formatter yang sama dipakai. Blok kosong (bagian tidak dihitung) = None.
     Versi kontrak lain: ValueError."""
     data = result_body["data"]
     if data["schema_version"] != STRUCTURE_SCHEMA_VERSION:
@@ -467,12 +524,17 @@ def split_structure_response(result_body: dict) -> tuple[dict, dict | None, dict
     def wrap(block):
         return None if block is None else {"success": result_body["success"], "data": block}
 
-    return wrap(data["pole"]), wrap(data["opening_part"]), wrap(data["baseplate"])
+    return (
+        wrap(data["pole"]),
+        wrap(data["opening_part"]),
+        wrap(data["baseplate"]),
+        wrap(data.get("foundation_caisson")),
+    )
 
 
 def strip_pole_error_prefix(error_body: dict) -> dict:
     """Jawaban 422 structure dengan path error tiang tanpa awalan pole_request., sama dengan
-    jawaban POST /api/pole/calculate. Path opening dan baseplate tidak berubah."""
+    jawaban POST /api/pole/calculate. Path opening, baseplate, dan foundation caisson tidak berubah."""
     errors = error_body.get("errors") if isinstance(error_body, dict) else None
     if not isinstance(errors, list):
         return error_body
