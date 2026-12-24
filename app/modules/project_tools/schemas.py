@@ -16,6 +16,7 @@ from app.modules.calculation.schemas import (
     BaseplateInput,
     CalculationCaseFields,
     CalculationInput,
+    ColumnBoundInput,
     FoundationCaissonInput,
     StepPoleInput,
 )
@@ -25,7 +26,7 @@ from app.utils.base_schema import CamelBaseModel
 _CONDITION_SCALE = Decimal("0.00001")
 
 
-class PoleToolConditions(CamelBaseModel):
+class PoleToolConditions(ColumnBoundInput):
     """Conditions sesi tool. windSpeed wajib: tool tanpa angin tidak bisa menghitung.
     Nilai dibulatkan ke skala kolom, supaya conditions yang disimpan sama persis dengan
     yang dipakai Hitung dan run (tidak langsung basi)."""
