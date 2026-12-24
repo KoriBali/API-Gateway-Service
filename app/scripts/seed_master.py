@@ -198,7 +198,8 @@ TAPER_LAMP = {
     "quantity": 1,
 }
 # Lengan tipe L dan T, material STK400 (TAPER_GEOMETRY_MATERIAL), sama dengan payload.
-TAPER_ARM_NAMES = ("照明アーム1", "照明アーム2")
+# Nama menurut jumlah arm: satu arm (tipe L) tanpa nomor, dua arm (tipe T) bernomor.
+TAPER_ARM_NAMES = {1: ("アーム",), 2: ("アーム1", "アーム2")}
 TAPER_ARM = {
     "diameter_mm": Decimal("60.5"),
     "thickness_mm": Decimal("3.2"),
@@ -699,7 +700,8 @@ async def _seed_taper_geometry(db):
                     ).limit(1)
                 )).scalar_one_or_none()
                 if has_arms is None:
-                    for name, angle in zip(TAPER_ARM_NAMES, row["arm_angles"]):
+                    arm_angles = row["arm_angles"]
+                    for name, angle in zip(TAPER_ARM_NAMES[len(arm_angles)], arm_angles, strict=True):
                         db.add(PoleStandardArm(
                             pole_standard_height_id=height.id,
                             material_id=material.id,
