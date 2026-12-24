@@ -134,6 +134,8 @@ def format_foundation_caisson_display(result_body: dict) -> FoundationCaissonDis
                 calculation_method=row["calculation_method"].lower(),
                 utilization_ratio=row["utilization_ratio"],
                 status=row["status"],
+                # Kuncinya tidak ada di run lama.
+                recommendation=row.get("recommendation"),
             )
             for row in data["foundation_caissons"]
         ],
