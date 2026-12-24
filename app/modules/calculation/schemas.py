@@ -641,8 +641,9 @@ class OverallDisplay(CamelBaseModel):
 # ===== Data laporan =====
 class ReportLoadRow(CamelBaseModel):
     """Satu baris tabel beban, apa adanya dari load_rows. Urutan Calculation Service:
-    per lengan badan lengan (arm) lalu objeknya (arm_object), objek langsung, kawat
-    udara, lalu step pole dari atas. Baris arm ditambah arm_object = seluruh lengan."""
+    arm, direct object, overhead wire, lalu step pole dari atas. Satu baris arm = satu
+    arm utuh, termasuk semua objeknya. arm_object hanya ada di run lama yang memecah
+    arm; di run itu baris arm = badan arm saja."""
     kind: Literal["arm", "arm_object", "direct_object", "overhead_wire", "pole"]
     name: str
     quantity: int
@@ -651,7 +652,7 @@ class ReportLoadRow(CamelBaseModel):
     wind_coefficient: float | None = None
     wind_load_n: float
     load_center_height_m: float
-    # arm dan arm_object: null.
+    # Null di baris arm (juga projected_area_m2 dan wind_coefficient, kecuali di run lama).
     wind_moment_nm: float | None = None
     # Kawat udara saja.
     wind_tension_n: float | None = None
