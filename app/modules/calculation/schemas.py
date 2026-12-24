@@ -1,3 +1,4 @@
+from math import inf
 from typing import Annotated, Any, ClassVar, Literal
 
 from pydantic import Field, StringConstraints, model_validator, field_validator
@@ -81,10 +82,34 @@ class CalculationCaseRead(CamelBaseModel):
 
 
 # ===== Input perhitungan (Hitung dan Simpan) =====
+# Kolom angka isian: Numeric(10, 5), jadi paling banyak 5 angka di depan koma. PostgreSQL
+# membulatkan ke 5 desimal dulu: mulai 99999.999995 nilainya menjadi 100000 dan ditolak kolom.
+_COLUMN_LIMIT = 99999.999995
+# Batas kolom Integer (quantity).
+_INTEGER_LIMIT = 2_147_483_647
+
+
+class ColumnBoundInput(CamelBaseModel):
+    """Parent model isian yang angkanya disimpan ke kolom Numeric(10, 5) atau Integer. Angka yang
+    tidak muat ditolak 422 di fieldnya, juga saat Hitung, supaya yang bisa dihitung selalu bisa
+    disimpan. Berlaku otomatis untuk field baru di turunannya."""
+
+    @field_validator("*")
+    @classmethod
+    def _fits_column(cls, value):
+        for number in value if isinstance(value, list) else (value,):
+            # Tak hingga dan NaN dilewatkan: jawaban 422 memuat nilainya dan tidak bisa ditulis ke JSON.
+            if isinstance(number, float) and _COLUMN_LIMIT <= abs(number) < inf:
+                raise ValueError("must be between -100000 and 100000 (exclusive)")
+            if isinstance(number, int) and abs(number) > _INTEGER_LIMIT:
+                raise ValueError(f"must be between -{_INTEGER_LIMIT} and {_INTEGER_LIMIT}")
+        return value
+
+
 ObjectName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255)]
 
 
-class DirectObjectInput(CamelBaseModel):
+class DirectObjectInput(ColumnBoundInput):
     """Satu objek langsung. Nama di-trim. Nilai numerik divalidasi Calculation Service."""
     name: ObjectName
     object_kind: ObjectKind
@@ -108,7 +133,7 @@ class DirectObjectInput(CamelBaseModel):
         return self
 
 
-class OverheadWireInput(CamelBaseModel):
+class OverheadWireInput(ColumnBoundInput):
     """Satu kawat udara. Nilai numerik divalidasi Calculation Service."""
     name: ObjectName
     mass_per_length_kg_m: float
@@ -122,7 +147,7 @@ class OverheadWireInput(CamelBaseModel):
     vertical_angle_deg: float = 0
 
 
-class ArmObjectInput(CamelBaseModel):
+class ArmObjectInput(ColumnBoundInput):
     """Satu objek di lengan. Arah hadapnya mengikuti lengan. Directional wajib punya luas samping;
     Omni boleh kosong, dan bila diisi dipakai Calculation Service untuk torsi lengan."""
     name: ObjectName
@@ -142,7 +167,7 @@ class ArmObjectInput(CamelBaseModel):
         return self
 
 
-class ArmInput(CamelBaseModel):
+class ArmInput(ColumnBoundInput):
     """Satu lengan. Badan lengan dihitung Calculation Service, tidak dikirim sebagai objek."""
     name: ObjectName
     material_id: str
@@ -162,7 +187,7 @@ class ArmInput(CamelBaseModel):
         return self
 
 
-class StepPoleInput(CamelBaseModel):
+class StepPoleInput(ColumnBoundInput):
     """Satu step pole yang dikirim di body (bukan disalin dari katalog). Kolom sama dengan
     StepPoleColumnsMixin + material_id. Nilai numerik divalidasi Calculation Service."""
     name: ObjectName
@@ -185,7 +210,7 @@ class StepPoleInput(CamelBaseModel):
         return self
 
 
-class OpeningPartInput(CamelBaseModel):
+class OpeningPartInput(ColumnBoundInput):
     """Satu opening pada tiang. Hanya geometri opening: diameter, tebal, material, dan momen
     diambil Calculation Service dari perhitungan tiang di tinggi opening."""
     name: ObjectName
@@ -228,7 +253,7 @@ class OpeningPartInput(CamelBaseModel):
 
 
 
-class BaseplateInput(CamelBaseModel):
+class BaseplateInput(ColumnBoundInput):
     """Satu baseplate di dasar tiang. Momen dan diameter tiang diambil Calculation Service
     dari perhitungan tiang di 0 m."""
     name: ObjectName
@@ -282,7 +307,7 @@ class BaseplateInput(CamelBaseModel):
         return self
 
 
-class FoundationCaissonInput(CamelBaseModel):
+class FoundationCaissonInput(ColumnBoundInput):
     """Satu pondasi caisson. Beban diambil Calculation Service dari perhitungan tiang."""
     name: ObjectName
     caisson_type: CalculationCaissonType
@@ -296,7 +321,7 @@ class FoundationCaissonInput(CamelBaseModel):
     ground_reaction_coefficient_factor: float = Field(gt=0)
 
 
-class CalculationInput(CamelBaseModel):
+class CalculationInput(ColumnBoundInput):
     """Isian satu halaman perhitungan tiang standard: pilihan tinggi dan beban tiang.
     Selain tiang, semuanya boleh kosong. Step pole tidak diterima: dari katalog pilihan tinggi.
     Opening Smart, baseplate, dan foundation caisson hanya bisa dihitung di Project Tools (PoleToolInput)."""

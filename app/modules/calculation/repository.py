@@ -45,6 +45,10 @@ _CASE_SCALAR_FIELDS = (
 )
 
 
+# Nilai terbesar kolom calculation_runs.utilization_ratio, Numeric(10, 5).
+_MAX_UTILIZATION_RATIO = 99999.99999
+
+
 class CalculationCaseRepository:
     """Satu request boleh punya banyak calculation case"""
 
@@ -297,7 +301,11 @@ class CalculationCaseRepository:
         parent_run_id: str | None = None, commit: bool = True,
     ) -> CalculationRun:
         """commit=False: hanya flush (id dan run_at sudah terisi); pemanggil menutup transaksi
-        dengan create_run berikutnya, misalnya run opening yang menunjuk run ini."""
+        dengan create_run berikutnya, misalnya run opening yang menunjuk run ini.
+        utilization_ratio dibatasi ke nilai terbesar kolomnya; angka lengkapnya tetap ada di
+        result_snapshot, yang dibaca tampilan dan laporan."""
+        if utilization_ratio is not None:
+            utilization_ratio = min(utilization_ratio, _MAX_UTILIZATION_RATIO)
         run = CalculationRun(
             calculation_case_id=case_id,
             run_type=run_type,
