@@ -597,6 +597,19 @@ class BaseplateDisplay(CamelBaseModel):
     items: list[BaseplateDisplayItem]
 
 
+class FoundationCaissonRecommendation(CamelBaseModel):
+    """Ukuran yang disarankan Calculation Service untuk beban dan tanah yang sama, dengan
+    utilization ratio di bawah target_ratio. Hanya informasi: hasil, Simpan, dan laporan
+    selalu memakai ukuran di isian."""
+    width_a_mm: float
+    width_b_mm: float
+    depth_mm: float
+    utilization_ratio: float
+    target_ratio: float
+    # Teks Calculation Service: "OK" / "NG".
+    status: str
+
+
 class FoundationCaissonDisplayItem(CamelBaseModel):
     """Hasil satu foundation caisson, apa adanya dari Calculation Service."""
     name: str
@@ -605,6 +618,8 @@ class FoundationCaissonDisplayItem(CamelBaseModel):
     utilization_ratio: float
     # Teks Calculation Service: "OK" / "NG".
     status: str
+    # None: ukuran tidak ditemukan, atau run lama yang dihitung sebelum ada recommendation.
+    recommendation: FoundationCaissonRecommendation | None = None
 
 
 class FoundationCaissonDisplayGoverning(CamelBaseModel):
