@@ -221,6 +221,7 @@ def _old_lighting_pole_section(position: dict) -> ReportSection:
         utilization_ratio=check["utilization_ratio"],
         limit_ratio=check.get("limit_ratio"),
         status=check_status(check["status"]),
+        equations=position.get("equations"),
     )
     
 
@@ -252,6 +253,7 @@ def _old_lighting_pole_arm(arm: dict) -> ReportArmResult:
         utilization_ratio=check["utilization_ratio"],
         limit_ratio=check.get("limit_ratio"),
         status=check_status(check["status"]),
+        equations=arm.get("equations"),
     )
 
 

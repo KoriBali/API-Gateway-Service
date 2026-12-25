@@ -654,9 +654,45 @@ class OverallDisplay(CamelBaseModel):
 
 
 # ===== Data laporan =====
+class ReportEquationDimension(CamelBaseModel):
+    """Arti satu simbol H atau L. Hanya berlaku di persamaan yang membawanya."""
+    symbol: str
+    value_m: float
+
+
+class ReportEquationTerm(CamelBaseModel):
+    """Satu suku. unit_load_n per unit; moment_nm sudah termasuk quantity."""
+    symbol: str
+    name: str
+    quantity: int
+    unit_load_n: float
+    lever: str
+    lever_m: float
+    moment_nm: float
+    text: str
+
+
+class ReportMomentEquation(CamelBaseModel):
+    """Persamaan siap cetak. Total dari Calculation Service, bukan hasil menghitung teksnya."""
+    text: str
+    terms: list[ReportEquationTerm]
+    moment_nm: float
+
+
+class ReportWindEquations(CamelBaseModel):
+    """Momen angin saja di satu posisi cek, tanpa tension overhead wire dan fix load arm."""
+    dimensions: list[ReportEquationDimension]
+    wind: ReportMomentEquation
+
+
+class ReportArmEquations(ReportWindEquations):
+    """Momen fix load dan momen angin di tumpuan arm."""
+    fix_load: ReportMomentEquation
+
+
 class ReportLoadRow(CamelBaseModel):
     """Satu baris tabel beban, apa adanya dari load_rows. Urutan Calculation Service:
-    arm, direct object, overhead wire, lalu step pole dari atas. Satu baris arm = satu
+    direct object, overhead wire, arm, lalu step pole dari atas. Satu baris arm = satu
     arm utuh, termasuk semua objeknya. arm_object hanya ada di run lama yang memecah
     arm; di run itu baris arm = badan arm saja."""
     kind: Literal["arm", "arm_object", "direct_object", "overhead_wire", "pole"]
@@ -694,9 +730,8 @@ class ReportSection(CamelBaseModel):
     arm_fix_load_moment_y_nm: float | None = None
     wind_tension_moment_x_nm: float | None = None
     wind_tension_moment_y_nm: float | None = None
-    # Rumus spreadsheet asal: momen angin = combined_moment_x_nm, momen tension kawat =
-    # |combined_moment_y_nm| - arm_fix_load_moment_nm. Murni hanya bila semua kawat dan
-    # lengan terpasang 0 derajat; selain itu tercampur komponen sumbu lain.
+    # Momen angin saja di sumbu X dan momen tension overhead wire di sumbu Y. Di run tanpa
+    # equations keduanya bisa tercampur komponen lain bila overhead wire atau arm bersudut.
     ordinary_wind_moment_nm: float | None = None
     wire_tension_moment_nm: float | None = None
     combined_moment_x_nm: float
@@ -707,6 +742,8 @@ class ReportSection(CamelBaseModel):
     utilization_ratio: float
     limit_ratio: float | None = None
     status: CheckStatus
+    # Urutan suku = urutan rows, jadi P1 adalah baris pertama.
+    equations: ReportWindEquations | None = None
 
 
 class ReportSpecification(CamelBaseModel):
@@ -843,7 +880,11 @@ class ReportArmLoad(CamelBaseModel):
     front_projected_area_m2: float
     wind_coefficient: float
     front_wind_load_n: float
+    # Lever fix_load_moment_nm.
     horizontal_load_distance_m: float
+    # Lever wind_moment_nm. Badan arm: setengah exposed length. None untuk run lama, yang
+    # memakai horizontal_load_distance_m.
+    wind_load_distance_m: float | None = None
     fix_load_moment_nm: float
     wind_moment_nm: float
     # Pada wind case laporan; berbeda dari nilai depan bila lengan tidak terpasang 0 derajat.
@@ -871,6 +912,8 @@ class ReportArmResult(CamelBaseModel):
     utilization_ratio: float
     limit_ratio: float | None = None
     status: CheckStatus
+    # Urutan suku = urutan loads, jadi W1 dan P1 adalah badan arm.
+    equations: ReportArmEquations | None = None
 
 
 class ReportOverheadWireResult(CamelBaseModel):
@@ -983,6 +1026,9 @@ class ReportOpeningPartBase(CamelBaseModel):
     status: CheckStatus
     # Teks laporan bahasa Jepang dari Calculation Service.
     engineering_note: str
+    # Momen angin di moment_evaluation_height_m. Stress memakai max_bending_moment_nm
+    # (momen gabungan). None untuk run sebelum Calculation Service mengirimnya.
+    equations: ReportWindEquations | None = None
 
 
 class ReportBoxOpeningPart(ReportOpeningPartBase):
